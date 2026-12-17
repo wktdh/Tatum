@@ -9,7 +9,8 @@ import {
 } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { build as buildBackend } from 'esbuild';
 import { build as buildFrontend } from 'vite';
 import sharp from 'sharp';
@@ -22,6 +23,7 @@ const APP_DIR = path.join(BUILD_DIR, APP_NAME);
 const RESOURCES_DIR = path.join(APP_DIR, 'Contents', 'Resources');
 const RUNTIME_DIR = path.join(RESOURCES_DIR, 'node_modules');
 const ARCH = process.arch;
+const SWIFT_ARCH = ARCH === 'x64' ? 'x86_64' : ARCH;
 const DMG_PATH = path.join(RELEASE_DIR, `Tatum-macos-${ARCH}.dmg`);
 const STAGING_DIR = path.join(BUILD_DIR, 'dmg');
 const SEA_FUSE = 'NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2';
@@ -162,7 +164,7 @@ mkdirSync(path.dirname(executablePath), { recursive: true });
 run('编译原生启动器', 'swiftc', [
   '-O',
   '-target',
-  `${ARCH}-apple-macos13.0`,
+  `${SWIFT_ARCH}-apple-macos13.0`,
   path.join(ROOT, 'scripts', 'macos', 'TatumLauncher.swift'),
   '-o',
   executablePath,
@@ -185,6 +187,62 @@ const info = `<?xml version="1.0" encoding="UTF-8"?>
 </dict></plist>`;
 writeFileSync(path.join(APP_DIR, 'Contents', 'Info.plist'), info);
 run('签署 Tatum.app', 'codesign', ['--force', '--deep', '--sign', '-', APP_DIR]);
+
+// 用每架构的 SEA 实际启动服务，并验证模型为空时配置接口与 sharp 缩略图正常。
+const smokeRoot = path.join(BUILD_DIR, 'smoke-data');
+removeGenerated(smokeRoot);
+for (const name of ['data', 'dist', 'input', 'output']) mkdirSync(path.join(smokeRoot, name), { recursive: true });
+cpSync(path.join(ROOT, 'dist'), path.join(smokeRoot, 'dist'), { recursive: true });
+const sample = await sharp({ create: { width: 320, height: 160, channels: 3, background: '#659b39' } })
+  .png()
+  .toBuffer();
+writeFileSync(path.join(smokeRoot, 'input', 'sample.png'), sample);
+writeFileSync(path.join(smokeRoot, 'output', 'sample.png'), sample);
+writeFileSync(
+  path.join(smokeRoot, 'data', 'batch.json'),
+  JSON.stringify({
+    dirIn: path.join(smokeRoot, 'input'),
+    dirOut: path.join(smokeRoot, 'output'),
+    status: 'done',
+    files: [{ rel: 'sample.png', out: 'sample.png', state: 'done', updatedAt: 1 }],
+  })
+);
+const smokePort = '5198';
+const smokeProcess = spawn(serverExecutable, [], {
+  cwd: ROOT,
+  env: { ...process.env, TATUM_ROOT: smokeRoot, TATUM_NO_OPEN: '1', PORT: smokePort },
+  stdio: 'ignore',
+});
+const smokeExit = once(smokeProcess, 'exit');
+try {
+  let ready = false;
+  for (let attempt = 0; attempt < 80; attempt++) {
+    if (smokeProcess.exitCode !== null) fail('SEA 服务启动失败');
+    try {
+      const response = await fetch(`http://127.0.0.1:${smokePort}/api/config`);
+      if (response.ok) {
+        const config = await response.json();
+        if (config.image.configured || config.video.configured) fail('macOS 发布包不应预设模型');
+        ready = true;
+        break;
+      }
+    } catch {}
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  if (!ready) fail('SEA 服务未能在测试时间内启动');
+  const thumbnail = await fetch(`http://127.0.0.1:${smokePort}/api/batch/image?rel=sample.png`, {
+    headers: { 'X-Tatum-Local': '1' },
+  });
+  if (thumbnail.status !== 200 || thumbnail.headers.get('content-type') !== 'image/webp') {
+    fail('macOS 发布包的 sharp 图片缩略图测试失败');
+  }
+} finally {
+  if (smokeProcess.exitCode === null) {
+    smokeProcess.kill();
+    await smokeExit;
+  }
+  removeGenerated(smokeRoot);
+}
 
 cpSync(APP_DIR, path.join(STAGING_DIR, APP_NAME), { recursive: true });
 run('创建 Applications 快捷方式', 'ln', ['-s', '/Applications', path.join(STAGING_DIR, 'Applications')]);

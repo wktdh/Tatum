@@ -162,6 +162,7 @@ rmSync(path.join(RESOURCES_DIR, 'Icon.iconset'), { recursive: true, force: true 
 const executablePath = path.join(APP_DIR, 'Contents', 'MacOS', 'TatumLauncher');
 mkdirSync(path.dirname(executablePath), { recursive: true });
 run('编译原生启动器', 'swiftc', [
+  '-parse-as-library',
   '-O',
   '-target',
   `${SWIFT_ARCH}-apple-macos13.0`,

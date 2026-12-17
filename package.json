@@ -1,0 +1,29 @@
+{
+  "name": "tatum",
+  "private": true,
+  "version": "1.1.0",
+  "description": "Tatum · 文生图 / 图生图 / 图生视频 一站式创作工具",
+  "type": "module",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "dev": "node scripts/dev.mjs",
+    "build": "vite build",
+    "icons": "node scripts/sync-icons.mjs",
+    "build:exe": "node scripts/build-exe.mjs"
+  },
+  "dependencies": {
+    "sharp": "^0.35.6",
+    "vue": "^3.5.13"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "^5.2.1",
+    "esbuild": "^0.28.2",
+    "pe-library": "^1.0.1",
+    "postject": "^1.0.0-alpha.6",
+    "resedit": "^2.0.3",
+    "vite": "^5.4.11"
+  }
+}

@@ -1,0 +1,42 @@
+<!-- 结果卡片：媒体 + 操作按钮 + 底部元信息 -->
+<script setup>
+import { computed } from 'vue';
+import MediaView from './MediaView.vue';
+import { openLightbox, openRefine, downloadItem, copyPrompt } from '../state.js';
+
+const props = defineProps({
+  item: { type: Object, required: true },
+});
+
+const refined = computed(() => Boolean(props.item.params?.refine));
+const sizeLabel = computed(() =>
+  props.item.kind === 'video'
+    ? `${props.item.resolution || '视频'} · ${props.item.duration}s`
+    : `${props.item.width}×${props.item.height}`
+);
+</script>
+
+<template>
+  <article class="card" :data-id="item.id">
+    <div class="card-media" :style="{ aspectRatio: `${item.width} / ${item.height}` }" @click="openLightbox(item, 'session')">
+      <MediaView :item="item" />
+      <div class="card-actions" @click.stop>
+        <button v-if="item.kind !== 'video'" type="button" title="继续修改这张图" @click="openRefine(item)">
+          <svg class="ic"><use href="#i-edit" /></svg>
+        </button>
+        <button type="button" title="下载" @click="downloadItem(item)">
+          <svg class="ic"><use href="#i-download" /></svg>
+        </button>
+        <button type="button" title="复制提示词" @click="copyPrompt(item)">
+          <svg class="ic"><use href="#i-copy" /></svg>
+        </button>
+      </div>
+      <span v-if="item.mock" class="badge-mock">MOCK</span>
+    </div>
+    <div class="card-meta">
+      <span v-if="refined" class="meta-tag" title="基于已有作品继续修改">修改</span>
+      <span>{{ sizeLabel }}</span><i class="sep"></i>
+      <span class="prompt-text">{{ item.prompt || '无提示词' }}</span>
+    </div>
+  </article>
+</template>

@@ -1,0 +1,12 @@
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+.workbuddy/
+skills/custom-*/
+data/
+.DS_Store
+*.log
+build/
+release/

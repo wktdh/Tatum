@@ -22,7 +22,7 @@ Tatum 是一个**本机运行的本地网页应用**：一个 Node 进程同时�
 | 系统集成 | 本地服务调系统文件夹选择框 | Windows 下由 PowerShell + WinForms 完成 |
 | 图标 | Phosphor Icons v2.1.1（MIT）内联 SVG sprite | `scripts/sync-icons.mjs` 生成，勿手改 |
 | 测试 / Lint | 无 | 改动后靠 `node --check` / `npm run build` + 实际运行验证 |
-| exe 打包 | Node SEA + esbuild + postject + resedit / pe-library（`scripts/build-exe.mjs`，`npm run build:exe`） | 产物 `release/Tatum/`（gitignore）；用 sharp 将 `public/tatum-logo.png` 转成 16–256px 多尺寸图标，在 SEA 注入前写入 EXE 资源；后端 bundle 时注入 `__TATUM_PACKAGED__=true`，`ROOT` 取 exe 目录；`sharp` 通过 `createRequire` 从同级 `node_modules/` 加载，不进入 SEA |
+| 桌面打包 | Windows Node SEA（`npm run build:exe`）；macOS Node SEA + SwiftUI 启动器（`npm run build:dmg`，macOS runner） | Windows 产物 `release/Tatum/`；macOS 产物 Apple Silicon / Intel DMG。macOS 启动器把可更新页面、默认 Skill 与用户数据分别保存在 `~/Library/Application Support/Tatum`，运行时使用应用包内对应架构的 Node 与 sharp |
 
 **关于依赖边界**：后端保持零第三方依赖（复制 `server.mjs`、`lib/`、`providers/` 即可运行）；前端自 Vue 3 迁移起需要 `npm install` 与构建步骤，`dist/` 是运行产物。若确有必要在后端引入新依赖，先在本文更新技术栈表并说明理由。
 

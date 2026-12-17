@@ -50,6 +50,12 @@ Tatum 是一个在本机运行、通过浏览器操作的 AI 图片与视频创�
 
 首次使用时在右上角设置中填写自己的 API Key、兼容接口地址与模型 ID，生成时需要联网调用模型服务。程序不预设模型，用户可只配置需要的图片或视频接口。发布包的配置和任务记录从空白开始，作品历史保存在使用者自己的浏览器中。配置保存在程序同级 `data/`，更新时请保留该目录和自行创建的 `skills/custom-*/`。
 
+## macOS 下载与使用
+
+在 [Releases](https://github.com/wktdh/Tatum/releases/latest) 下载对应芯片版本的 DMG：Apple 芯片选 `Tatum-macos-arm64.dmg`，Intel 芯片选 `Tatum-macos-x64.dmg`。打开 DMG，将 Tatum 拖到 Applications 后启动。首次启动若 macOS 提示无法验证开发者，在 Finder 中按住 Control 点按 Tatum，选择“打开”。
+
+macOS 版启动后会自动打开浏览器，Tatum 窗口用于查看运行状态和退出服务。设置和作品配置保存在 `~/Library/Application Support/Tatum`。
+
 ## 功能与实现说明
 
 - 本地网页应用：后端为零第三方依赖的 Node 服务，前端为 **Vue 3 + Vite**（创作页与批量处理页均为 Vue 单文件组件）

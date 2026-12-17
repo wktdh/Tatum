@@ -165,7 +165,7 @@ writeFileSync(
     'Tatum 便携版',
     '',
     '1. 双击 Tatum.exe 启动本地服务，稍等片刻会自动打开默认浏览器（默认地址 http://localhost:5173）。',
-    '2. 首次使用请点右上角齿轮，填写 OpenAI（生图）与火山方舟（生视频）的 API Key、接口地址与模型。',
+    '2. 首次使用请点右上角齿轮，填写兼容图片与视频接口的 API Key、地址与模型 ID。',
     '3. 配置保存在同级 data/ 目录（data/settings.json），自定义 Skill 保存在 skills/ 目录。',
     '4. 运行时请保持命令行窗口开启；关闭该窗口即停止服务。',
     '5. 请勿单独移动 Tatum.exe，需与同级 dist、skills、node_modules 目录放在一起。',

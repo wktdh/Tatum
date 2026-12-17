@@ -1,7 +1,7 @@
 {
   "name": "tatum",
   "private": true,
-  "version": "1.1.1",
+  "version": "1.1.2",
   "description": "Tatum · 文生图 / 图生图 / 图生视频 一站式创作工具",
   "type": "module",
   "engines": {
@@ -12,7 +12,8 @@
     "dev": "node scripts/dev.mjs",
     "build": "vite build",
     "icons": "node scripts/sync-icons.mjs",
-    "build:exe": "node scripts/build-exe.mjs"
+    "build:exe": "node scripts/build-exe.mjs",
+    "build:dmg": "node scripts/build-macos.mjs"
   },
   "dependencies": {
     "sharp": "^0.35.6",

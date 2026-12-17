@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 
 import { loadEnv } from './lib/env.mjs';
 import { initSettings, saveSetting, settingsView, getSetting, PROVIDER_FIELDS } from './lib/settings.mjs';
-import { STYLES, STYLE_IDS, MODEL_PRESETS } from './lib/styles.mjs';
+import { STYLES, STYLE_IDS } from './lib/styles.mjs';
 import { initSkills, listSkills, normalizeSkillId, buildImagePrompt, createSkill, deleteSkill } from './lib/skills.mjs';
 import { getImageProvider, getVideoProvider, findProvider, providerStatus } from './providers/index.mjs';
 import { dimsFromDataUrl } from './lib/media.mjs';
@@ -606,7 +606,9 @@ function persistSettings(payload = {}) {
     patch[mode === 'image' ? 'IMAGE_PROVIDER' : 'VIDEO_PROVIDER'] = pid;
     const fields = PROVIDER_FIELDS[pid];
     const modelField = fields?.[mode === 'image' ? 'imageModel' : 'videoModel'];
-    if (modelField && typeof block.model === 'string') patch[modelField] = block.model.trim();
+    if (!modelField) throw new Error(`${provider.label} 暂不支持配置${mode === 'image' ? '图片' : '视频'}模型 ID`);
+    const model = typeof block.model === 'string' ? block.model.trim() : '';
+    if (model) patch[modelField] = model;
   };
 
   takeMode(payload.image, 'image');
@@ -869,17 +871,20 @@ const server = http.createServer(async (req, res) => {
     if (pathname === '/api/config' && req.method === 'GET') {
       const image = getImageProvider();
       const video = getVideoProvider();
-      const imageConfigured = image.id === 'mock' ? true : Boolean(image.live());
-      const videoConfigured = video.id === 'mock' ? true : Boolean(video.live());
-      // 图片标签带上当前实际使用的模型 ID（openai.mjs 里的 label 是固定的默认名）
-      const imageLabel =
-        image.id === 'openai' ? `OpenAI · ${getSetting('OPENAI_IMAGE_MODEL') || 'gpt-image-1'}` : image.label;
+      const imageModel = PROVIDER_FIELDS[image.id]?.imageModel ? getSetting(PROVIDER_FIELDS[image.id].imageModel) : '';
+      const videoModel = PROVIDER_FIELDS[video.id]?.videoModel ? getSetting(PROVIDER_FIELDS[video.id].videoModel) : '';
+      const imageConfigured = image.id === 'mock' ? true : Boolean(image.imageLive?.() ?? image.live());
+      const videoConfigured = video.id === 'mock' ? true : Boolean(video.videoLive?.() ?? video.live());
+      const imageShort = image.short || image.label;
+      const videoShort = video.short || video.label;
+      const imageLabel = `${imageShort} · ${imageModel || '未配置模型'}`;
+      const videoLabel = `${videoShort} · ${videoModel || '未配置模型'}`;
       json(res, 200, {
         // 图片模型（文生图 / 图生图）
         image: {
           provider: image.id,
           label: imageLabel,
-          short: image.short || image.label,
+          short: imageShort,
           configured: imageConfigured,
           supports: image.supports,
           maxRefImages: image.maxRefImages || MAX_REF_IMAGES,
@@ -887,8 +892,8 @@ const server = http.createServer(async (req, res) => {
         // 视频模型（文生视频 / 图生视频）
         video: {
           provider: video.id,
-          label: video.label,
-          short: video.short || video.label,
+          label: videoLabel,
+          short: videoShort,
           configured: videoConfigured,
           supports: { video: Boolean(video.supports?.video), seed: Boolean(video.supports?.seed) },
           // 时长范围（整数秒）随当前模型变化，前端据此限制自定义时长输入
@@ -913,10 +918,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname === '/api/settings' && req.method === 'GET') {
-      json(res, 200, {
-        ...settingsPayload(),
-        presets: MODEL_PRESETS,
-      });
+      json(res, 200, settingsPayload());
       return;
     }
 
@@ -931,7 +933,7 @@ const server = http.createServer(async (req, res) => {
       }
       try {
         const saved = persistSettings(payload);
-        json(res, 200, { ok: true, ...saved, presets: MODEL_PRESETS });
+        json(res, 200, { ok: true, ...saved });
       } catch (err) {
         json(res, 400, { error: err.message || '保存失败' });
       }

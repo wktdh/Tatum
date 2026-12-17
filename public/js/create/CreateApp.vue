@@ -57,8 +57,8 @@ const badge = computed(() => {
   const videoPending = video.provider !== 'mock' && !video.configured;
   const pending = imagePending || videoPending;
   const lines = [
-    `图片模型：${image.label || image.provider}${imagePending ? '（未配置 API Key）' : ''}`,
-    `视频模型：${video.label || video.provider}${videoPending ? '（未配置 API Key）' : ''}`,
+    `图片模型：${image.label || image.provider}${imagePending ? '（请检查 API Key 和模型 ID）' : ''}`,
+    `视频模型：${video.label || video.provider}${videoPending ? '（请检查 API Key 和模型 ID）' : ''}`,
   ];
   return {
     text: `图片 ${image.short || image.label}${imagePending ? '·待配置' : ''} · 视频 ${video.short || video.label}${

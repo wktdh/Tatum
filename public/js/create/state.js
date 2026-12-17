@@ -120,10 +120,10 @@ const STYLE_FALLBACK = [
   { id: 'pixel', label: '像素风' },
 ];
 
-const PROVIDER_SHORT = { mock: '模拟模式', ark: '火山方舟', openai: 'OpenAI' };
+const PROVIDER_SHORT = { mock: '模拟模式', ark: '方舟兼容接口', openai: 'OpenAI 兼容图片' };
 const SETTINGS_MODELS = {
-  image: { pid: 'openai', field: 'imageModel', presetsKey: 'image' },
-  video: { pid: 'ark', field: 'videoModel', presetsKey: 'video' },
+  image: { pid: 'openai', field: 'imageModel' },
+  video: { pid: 'ark', field: 'videoModel' },
 };
 
 /* ============================================================
@@ -191,8 +191,6 @@ function emptySettingsForm() {
     configured: false,
     hint: '',
     model: '',
-    customModel: '',
-    options: [],
     defaultBaseUrl: '',
   };
 }
@@ -1828,24 +1826,16 @@ function providerShort(pid) {
 }
 
 function fillSettingsForm(mode, data) {
-  const { pid, field: modelField, presetsKey } = SETTINGS_MODELS[mode];
+  const { pid, field: modelField } = SETTINGS_MODELS[mode];
   const form = state.settings.form[mode];
   const d = data?.[pid] || {};
   const savedModel = String(d[modelField] || '').trim();
-  const models = data?.presets?.[pid]?.[presetsKey] || [];
-  const options = models.map((m) => ({ id: m.id, label: m.label || m.id }));
-  if (savedModel && !options.some((o) => o.id === savedModel)) {
-    options.unshift({ id: savedModel, label: `当前使用 · ${savedModel}` });
-  }
-  const selectValue = savedModel || options[0]?.id || '__custom__';
   form.pid = pid;
   form.apiKey = '';
   form.baseUrl = d.baseUrl || '';
   form.configured = Boolean(d.configured);
   form.hint = d.hint || '';
-  form.options = options;
-  form.model = selectValue;
-  form.customModel = selectValue === '__custom__' ? savedModel : '';
+  form.model = savedModel;
   form.defaultBaseUrl = data?.providers?.find((p) => p.id === pid)?.defaultBaseUrl || '';
 }
 
@@ -1879,16 +1869,15 @@ export function closeSettings() {
 }
 
 function readFormModel(mode) {
-  const form = state.settings.form[mode];
-  return form.model === '__custom__' ? form.customModel.trim() : String(form.model || '').trim();
+  return String(state.settings.form[mode].model || '').trim();
 }
 
 export async function applySettings() {
   if (!state.settings.data || state.settings.saving) return;
   const imageModel = readFormModel('image');
   const videoModel = readFormModel('video');
-  if (!imageModel || !videoModel) {
-    toast('请选择模型，或在「自定义模型 ID…」下填写模型 ID', 'error');
+  if (!imageModel && !videoModel) {
+    toast('请至少填写图片或视频模型 ID', 'error');
     return;
   }
   const payload = {
@@ -1905,7 +1894,7 @@ export async function applySettings() {
     state.settings.data = { ...state.settings.data, ...saved };
     await loadConfig();
     closeSettings();
-    toast(`已应用：图片 ${providerShort('openai')} · 视频 ${providerShort('ark')}`, 'ok');
+    toast('图片和视频模型配置已应用', 'ok');
   } catch (err) {
     toast(err.message || '保存失败', 'error');
   } finally {

@@ -1,7 +1,7 @@
 {
   "name": "tatum",
   "private": true,
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Tatum · 文生图 / 图生图 / 图生视频 一站式创作工具",
   "type": "module",
   "engines": {

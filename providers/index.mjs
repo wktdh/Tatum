@@ -1,5 +1,4 @@
-// 服务商注册表：图片与视频可以各自选择服务商 / 模型。
-// 新增服务商只需在此登记，并实现 images() / video() 两个函数。
+// 图片和视频分别使用自己的兼容接口适配器，模型 ID 与服务商地址由用户配置。
 
 import * as mock from './mock.mjs';
 import * as ark from './ark.mjs';
@@ -9,7 +8,7 @@ import { getSetting } from '../lib/settings.mjs';
 export const REGISTRY = [mock, ark, openai];
 export const IDS = REGISTRY.map((p) => p.id);
 
-// 设置面板只保留这两个模型：图片固定 OpenAI，视频固定火山方舟 Seedance
+// 内部选择对应的 API 协议适配器，不会替用户预选模型 ID。
 export const MODEL_PROVIDERS = {
   image: ['openai'],
   video: ['ark'],
@@ -20,12 +19,12 @@ export function findProvider(name) {
   return REGISTRY.find((p) => p.id === id) || null;
 }
 
-/** 图片模型使用的服务商：固定 OpenAI（IMAGE_PROVIDER / PROVIDER 不再用于切换） */
+/** 图片接口使用 OpenAI Images API 兼容协议 */
 export function imageProviderName() {
   return MODEL_PROVIDERS.image[0];
 }
 
-/** 视频模型使用的服务商：固定火山方舟（Seedance） */
+/** 视频接口使用火山方舟视频 API 兼容协议 */
 export function videoProviderName() {
   return MODEL_PROVIDERS.video[0];
 }

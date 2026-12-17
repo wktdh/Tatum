@@ -1,4 +1,4 @@
-// OpenAI 图像适配器（gpt-image-1 / dall-e 系列）。视频能力请使用方舟。
+// OpenAI 兼容图像适配器（/images/generations 与 /images/edits）。
 
 import {
   RATIOS_OPENAI,
@@ -10,22 +10,22 @@ import {
 import { getSetting, isUsableKey } from '../lib/settings.mjs';
 
 export const id = 'openai';
-export const label = 'OpenAI · gpt-image-1';
-export const short = 'OpenAI';
+export const label = 'OpenAI 兼容图像接口';
+export const short = 'OpenAI 兼容图片';
 export const defaultBaseUrl = 'https://api.openai.com/v1';
 export const supports = { image: true, video: false, imageEdit: true, seed: false };
 export const maxRefImages = 10; // 界面统一上限 10 张参考图（gpt-image 系列多图编辑上限更高）
 
 const BASE = () => getSetting('OPENAI_BASE_URL') || 'https://api.openai.com/v1';
-const MODEL = () => getSetting('OPENAI_IMAGE_MODEL') || 'gpt-image-1';
+const MODEL = () => getSetting('OPENAI_IMAGE_MODEL');
 
 export function live() {
-  return isUsableKey(getSetting('OPENAI_API_KEY'));
+  return isUsableKey(getSetting('OPENAI_API_KEY')) && Boolean(MODEL());
 }
 
 function authHeader() {
   const apiKey = getSetting('OPENAI_API_KEY');
-  if (!isUsableKey(apiKey)) throw new Error('未配置 OpenAI API Key，请点右上角齿轮填入后重试');
+  if (!isUsableKey(apiKey)) throw new Error('请先在设置中填写图片 API Key');
   return { Authorization: `Bearer ${apiKey}` };
 }
 
@@ -90,6 +90,7 @@ async function requestOnce(prompt, size, refImages, n = 1) {
 export async function images(params, onProgress = () => {}) {
   const { prompt = '', ratio = '1:1', count = 1, refImages = [], sourceSize = null } = params;
   if (!prompt.trim()) throw new Error('提示词不能为空');
+  if (!MODEL()) throw new Error('请先在设置中填写图像模型 ID');
 
   const n = Math.max(1, Math.min(10, Number(count) || 1));
   // gpt-image-1 只有 1024²/1536×1024/1024×1536 三档，原图尺寸只能取最接近的一档

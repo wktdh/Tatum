@@ -6,8 +6,8 @@ import { RATIOS_2K, ratioSize, urlToDataUrl, sleep, fitSize } from '../lib/media
 import { getSetting, isUsableKey } from '../lib/settings.mjs';
 
 export const id = 'ark';
-export const label = '火山方舟 · 豆包 Seedream / Seedance';
-export const short = '火山方舟';
+export const label = '方舟兼容生成接口';
+export const short = '方舟兼容接口';
 export const defaultBaseUrl = 'https://ark.cn-beijing.volces.com/api/v3';
 export const supports = { image: true, video: true, imageEdit: true, seed: true };
 export const maxRefImages = 10; // Seedream 4.0 组图参考上限
@@ -22,8 +22,8 @@ function parseSeed(value) {
 }
 
 const BASE = () => getSetting('ARK_BASE_URL') || 'https://ark.cn-beijing.volces.com/api/v3';
-const IMAGE_MODEL = () => getSetting('ARK_IMAGE_MODEL') || 'doubao-seedream-4-0-250828';
-const VIDEO_MODEL = () => getSetting('ARK_VIDEO_MODEL') || 'doubao-seedance-1-0-pro-250528';
+const IMAGE_MODEL = () => getSetting('ARK_IMAGE_MODEL');
+const VIDEO_MODEL = () => getSetting('ARK_VIDEO_MODEL');
 
 /**
  * 当前视频模型支持的时长范围（整数秒）：
@@ -53,6 +53,14 @@ export function videoResolutions() {
 
 export function live() {
   return isUsableKey(getSetting('ARK_API_KEY'));
+}
+
+export function imageLive() {
+  return Boolean(IMAGE_MODEL()) && live();
+}
+
+export function videoLive() {
+  return Boolean(VIDEO_MODEL()) && live();
 }
 
 async function request(pathname, init = {}) {
@@ -121,6 +129,7 @@ export async function images(params, onProgress = () => {}) {
   } = params;
 
   if (!prompt.trim()) throw new Error('提示词不能为空');
+  if (!IMAGE_MODEL()) throw new Error('请先在设置中填写图像模型 ID');
 
   const total = Math.max(1, Math.min(10, Number(count) || 1));
   const size = (sourceSize && sizeFromDims(sourceSize)) || ratioSize(ratio, RATIOS_2K);
@@ -179,6 +188,7 @@ export async function video(params, onProgress = () => {}) {
   } = params;
 
   if (!prompt.trim() && !firstFrame) throw new Error('请填写运镜描述或上传首帧图');
+  if (!VIDEO_MODEL()) throw new Error('请先在设置中填写视频模型 ID');
 
   // 时长以当前模型的支持范围为准；服务端通常已按范围归整，这里再兜底校验一次
   const { min: minDuration, max: maxDuration } = videoDuration();

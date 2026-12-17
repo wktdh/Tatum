@@ -1,6 +1,5 @@
 <!-- 设置弹窗：图片模型 / 视频模型配置与作品保存位置 -->
 <script setup>
-import { nextTick, reactive } from 'vue';
 import {
   state,
   openSettings,
@@ -16,31 +15,26 @@ const PANES = [
   {
     mode: 'image',
     label: '图片模型',
-    note: '文生图 / 图生图使用 · OpenAI',
-    modelTitle: '图像模型',
-    modelNote: '从列表选择，也可自定义模型 ID',
+    note: '文生图 / 图生图使用，兼容 OpenAI 图像 API 的服务商',
+    modelTitle: '图像模型 ID',
+    modelNote: '从服务商控制台复制模型 ID',
+    baseUrlPlaceholder: '兼容 /v1/images/generations 与 /v1/images/edits 的地址',
+    baseUrlNote: '填写兼容 OpenAI 的图片接口地址，例如 https://api.openai.com/v1。',
   },
   {
     mode: 'video',
     label: '视频模型',
-    note: '文生视频 / 图生视频使用 · 火山方舟 Seedance',
-    modelTitle: '视频模型',
-    modelNote: '从列表选择 Seedance 模型，也可自定义 ID',
+    note: '文生视频 / 图生视频使用，兼容火山方舟视频 API 的服务商',
+    modelTitle: '视频模型 ID',
+    modelNote: '从服务商控制台复制模型 ID',
+    baseUrlPlaceholder: '兼容 /api/v3/contents/generations 的地址',
+    baseUrlNote: '填写兼容火山方舟视频 API 的地址，通常以 /api/v3 结尾。',
   },
 ];
 
 const supported = saver.isSupported();
-const customInputs = reactive({});
-
 function selectTab(mode) {
   state.settings.tab = mode;
-}
-
-function onModelSelect(mode) {
-  const form = state.settings.form[mode];
-  if (form.model === '__custom__') {
-    nextTick(() => customInputs[mode]?.focus());
-  }
 }
 
 function pickDir() {
@@ -134,18 +128,15 @@ function pickDir() {
 
                 <div class="field">
                   <div class="field-head">
-                    <span class="field-label">接口地址</span>
-                    <span class="field-note">留空使用默认</span>
+                    <span class="field-label">兼容接口地址</span>
+                    <span class="field-note">使用服务商提供的接口前缀</span>
                   </div>
                   <input
                     v-model="state.settings.form[pane.mode].baseUrl"
                     type="text"
-                    :placeholder="state.settings.form[pane.mode].defaultBaseUrl"
+                    :placeholder="pane.baseUrlPlaceholder"
                   />
-                  <p v-if="pane.mode === 'video'" class="base-url-tip">
-                    火山方舟官方地址以 /api/v3 结尾；使用中转站时同样要填其方舟兼容地址（如
-                    https://ai.julingcloud.cn/api/v3），不要填成图片用的 /v1。
-                  </p>
+                  <p class="base-url-tip">{{ pane.baseUrlNote }}</p>
                 </div>
 
                 <div class="field">
@@ -153,30 +144,11 @@ function pickDir() {
                     <span class="field-label">{{ pane.modelTitle }}</span>
                     <span class="field-note">{{ pane.modelNote }}</span>
                   </div>
-                  <div class="select-wrap">
-                    <select
-                      v-model="state.settings.form[pane.mode].model"
-                      :aria-label="pane.modelTitle"
-                      @change="onModelSelect(pane.mode)"
-                    >
-                      <option
-                        v-for="opt in state.settings.form[pane.mode].options"
-                        :key="opt.id"
-                        :value="opt.id"
-                      >
-                        {{ opt.label }}{{ opt.label.includes(opt.id) ? '' : `（${opt.id}）` }}
-                      </option>
-                      <option value="__custom__">自定义模型 ID…</option>
-                    </select>
-                    <svg class="ic"><use href="#i-chevron" /></svg>
-                  </div>
                   <input
-                    v-if="state.settings.form[pane.mode].model === '__custom__'"
-                    :ref="(el) => (customInputs[pane.mode] = el)"
-                    v-model="state.settings.form[pane.mode].customModel"
+                    v-model="state.settings.form[pane.mode].model"
                     type="text"
                     class="model-custom"
-                    placeholder="输入控制台里的模型 ID"
+                    placeholder="从服务商控制台复制模型 ID"
                   />
                 </div>
               </div>
@@ -184,7 +156,7 @@ function pickDir() {
           </section>
 
           <p class="settings-note">
-            用上方标签切换图片与视频模型配置；模型 ID 以服务商控制台里「已开通」的实际值为准，不确定时先保持候选默认值。
+            图片接口兼容 OpenAI 图像 API；视频接口兼容火山方舟视频 API。可填写支持对应接口格式的服务商提供的地址、API Key 和模型 ID；应用不会预填模型。
           </p>
 
           <div class="settings-panel save-loc-panel">

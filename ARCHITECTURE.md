@@ -17,7 +17,7 @@ Tatum 是一个**本机运行的本地网页应用**：一个 Node 进程同时�
 | 本地存储（浏览器） | IndexedDB | 作品记录 + 偏好键值（`public/js/store.js`） |
 | 本地存储（服务端） | JSON 文件 | `data/settings.json`（界面保存的配置）、`data/batch.json`（批量队列状态） |
 | 配置来源 | `.env` 兜底，`data/settings.json` 优先 | 见 §4.2 |
-| 模型接入 | `providers/` 适配器 | 图片固定 `openai`，视频固定 `ark`（Seedance）；`mock` 仅调试 |
+| 模型接入 | `providers/` 适配器 | 图片使用 OpenAI Images API 兼容适配器，视频使用方舟视频 API 兼容适配器；模型 ID 由用户填写且无应用默认值 |
 | 提示词 Skill | `skills/<id>/SKILL.md` + `lib/skills.mjs` | 只读取 Markdown 作为提示词方法（不执行脚本）；`buildImagePrompt()` 统一组装最终提示词；支持从创作页描述/参数生成 `skills/custom-*/SKILL.md` |
 | 系统集成 | 本地服务调系统文件夹选择框 | Windows 下由 PowerShell + WinForms 完成 |
 | 图标 | Phosphor Icons v2.1.1（MIT）内联 SVG sprite | `scripts/sync-icons.mjs` 生成，勿手改 |
@@ -42,13 +42,13 @@ tatum/
 │   ├── env.mjs             极简 .env 解析与加载
 │   ├── settings.mjs        配置读写：settings.json 优先、.env 兜底、密钥打码
 │   ├── batch.mjs           批量队列：递归扫描、并发工作池、重试、暂停/继续、断点续跑
-│   ├── styles.mjs          风格预设 STYLES 与模型候选 MODEL_PRESETS
+│   ├── styles.mjs          风格预设 STYLES
 │   ├── skills.mjs          提示词 Skill：扫描 skills/、解析 frontmatter、buildImagePrompt 组装
 │   └── media.mjs           比例→像素表、dataURL 工具、纯 JS 读取图片尺寸、OpenAI 档位就近匹配
 ├── skills/
 │   └── gpt-images/         内置提示词 Skill（MIT，来源 github.com/lukasersil/gpt-images）：SKILL.md + references/*.md
 ├── providers/
-│   ├── index.mjs           注册表 REGISTRY、MODEL_PROVIDERS、getImageProvider/getVideoProvider
+│   ├── index.mjs           注册表 REGISTRY、兼容协议适配器选择、getImageProvider/getVideoProvider
 │   ├── openai.mjs          图片：/images/generations 与 /images/edits
 │   ├── ark.mjs             火山方舟：Seedream 出图 / Seedance 视频（提交 + 轮询），时长范围校验
 │   └── mock.mjs            模拟模式：本地生成 SVG，仅当显式配置时兜底
@@ -145,7 +145,7 @@ lib/batch.mjs：递归扫描输入目录 → 并发工作池（2–10，默认 6
 - **必须周期性调用 `onProgress(stage, pct)`**，stage 为面向用户的短句，pct 为 0–100。
 - 图片/视频参数由 `server.mjs` 的 `normalize()` 统一清洗后传入（见 §6），适配器不再信任前端原始结构。
 - 想支持新的时长/尺寸能力，优先在适配器内按模型 ID 判定并暴露给 `/api/config`，前端不写死模型规则。
-- `MODEL_PROVIDERS` 当前固定 `{ image: ['openai'], video: ['ark'] }`，前端 `MODEL_PROVIDER_IDS` 同步；改这个归属是产品决策，不是扩展点。
+- 图片使用 OpenAI Images API 兼容协议，视频使用火山方舟视频 API 兼容协议；用户自由填写接口地址、API Key 与模型 ID，应用不提供模型预设或默认 ID。接口需符合适配器要求的请求与响应格式。
 - `openai.mjs` 的 `video()` 只是占位报错；`ark.mjs` 的 `images()` 仍保留但当前未被路由使用。
 
 ### 4.2 配置与密钥（`lib/settings.mjs` + `.env`）
@@ -216,12 +216,12 @@ lib/batch.mjs：递归扫描输入目录 → 并发工作池（2–10，默认 6
 4. `server.mjs` 的 `normalize()` 做类型与宽松范围校验；
 5. 范围/能力若随模型变化，由服务商导出 → `/api/config` 下发 → 前端读取并归整，不写死。
 
-**新增一个服务商**（当前产品固定图片/视频归属，仅调试或换绑时用）
+**新增一种接口协议**
 
 1. `providers/` 新建 `<id>.mjs`，按 §4.1 导出；
 2. 登记到 `providers/index.mjs` 的 `REGISTRY`；
 3. 在 `lib/settings.mjs` 的 `PROVIDER_FIELDS` 与 `EDITABLE` 补字段；
-4. 设置面板与服务商下拉的可用范围由 `MODEL_PROVIDERS`、前端 `MODEL_PROVIDER_IDS` 决定，需要放开时同步修改；
+4. 在设置说明中写清请求与响应格式要求，并移除适配器已有默认模型 ID；
 5. 跑通一次 `node server.mjs` 后确认 `/api/config` 的 `configured`、`supports`、`video.duration`、`video.resolutions` 正确。
 
 **新增一个 API**
@@ -260,7 +260,7 @@ lib/batch.mjs：递归扫描输入目录 → 并发工作池（2–10，默认 6
 - 无账号、无云同步、无多人协作；数据仅本机。
 - 提示词 Skill 只作用于图片请求的 `prompt`：服务端读取 `skills/<id>/SKILL.md` 与 references 仅作说明/来源展示，不执行脚本、不自动请求 Skill 描述里的外部接口；`gpt-images` 的 `official-spec.md` 是上游快照，硬参数以当前服务商为准。自定义 Skill 由 `POST /api/skills` 从当前描述/参数生成（不做模型改写），可由 `DELETE /api/skills/<id>` 删除，文件写入/删除后当前进程热重载；`deleteSkill()` 只接受注册表中 `custom: true` 的 Skill，且目标必须是 `skills/` 的直接子目录（用 `path.relative` 校验），拒绝删除内置 Skill 与任何越界路径。
 - mock 模式的「视频」是 8 张 SVG 关键帧循环，不是真实 mp4；mock 仅在显式配置时使用，不展示在设置选项里。
-- OpenAI `images/edits` 不接收 `strength`；gpt-image-1 仅 1024²、1536×1024、1024×1536 三档，「原图尺寸 / 继续修改」取最接近档位。
+- 图片适配器按 OpenAI Images API 的请求与响应格式工作，模型 ID 与接口地址由用户填写。API 兼容服务实际支持的编辑参数与尺寸档位可能不同。
 - 方舟不支持参考强度参数；视频时长范围按模型 ID 推断，第三方中转可能更窄，以接口报错为准。
 - 系统文件夹选择框仅 Windows 支持，批量处理的输入目录也可直接粘贴本机绝对路径。
 - 前端两个页面均已是 Vue 3 单文件组件（创作页 `public/js/create/`、批量页 `public/js/batch/`）；创作页采用「共享 reactive state + 组件只读渲染」的组织方式，新增交互优先改 `state.js` 动作而不是在组件里操作 DOM。
@@ -270,6 +270,6 @@ lib/batch.mjs：递归扫描输入目录 → 并发工作池（2–10，默认 6
 ## 8. 改动守则
 
 1. 改前先定位所属区块与契约（§4）；改完 `node --check` 服务端脚本、`npm run build` 验证前端可构建（含 Vue 模板编译），再做一次实际运行验证：服务端改动看 `/api/config` 与真实/模拟流程，页面改动看 `npm run dev` 下页面与控制台。
-2. 不回退既有产品约定：模型归属固定、作品只存 IndexedDB、前端不直连厂商、本机接口必须带鉴权头、密钥不明文外泄。
+2. 作品历史只存 IndexedDB，前端不直连厂商，本机接口必须带鉴权头，密钥不明文外泄。
 3. 改动涉及结构、约定、技术栈时，更新本文件与 README 对应描述。
 4. `data/` 与 `.env` 属于运行期数据，不纳入文档示例或提交内容。

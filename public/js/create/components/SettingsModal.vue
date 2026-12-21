@@ -1,5 +1,7 @@
 <!-- 设置弹窗：图片模型 / 视频模型配置与作品保存位置 -->
 <script setup>
+import { computed, watch } from 'vue';
+import { videoResolutionsForModel, normalizeVideoResolution } from '../../video-models.js';
 import {
   state,
   openSettings,
@@ -31,6 +33,11 @@ const PANES = [
     baseUrlNote: '填写兼容火山方舟视频 API 的地址，通常以 /api/v3 结尾。',
   },
 ];
+
+const videoQualityOptions = computed(() => videoResolutionsForModel(state.settings.form.video.model));
+watch(() => state.settings.form.video.model, model => {
+  state.settings.form.video.resolution = normalizeVideoResolution(state.settings.form.video.resolution, model);
+});
 
 const supported = saver.isSupported();
 function selectTab(mode) {
@@ -150,6 +157,34 @@ function pickDir() {
                     class="model-custom"
                     placeholder="从服务商控制台复制模型 ID"
                   />
+                </div>
+
+                <div v-if="pane.mode === 'image'" class="field">
+                  <div class="field-head">
+                    <label class="field-label" for="image-quality">图片质量</label>
+                  </div>
+                  <div class="select-wrap">
+                    <select id="image-quality" v-model="state.settings.form.image.quality">
+                      <option value="auto">自动</option>
+                      <option value="low">低</option>
+                      <option value="medium">中</option>
+                      <option value="high">高</option>
+                    </select>
+                    <svg class="ic"><use href="#i-chevron" /></svg>
+                  </div>
+                </div>
+                <div v-else class="field">
+                  <div class="field-head">
+                    <label class="field-label" for="video-quality">视频质量（分辨率）</label>
+                  </div>
+                  <div class="select-wrap">
+                    <select id="video-quality" v-model="state.settings.form.video.resolution">
+                      <option v-for="resolution in videoQualityOptions" :key="resolution" :value="resolution">
+                        {{ resolution.toUpperCase() }}
+                      </option>
+                    </select>
+                    <svg class="ic"><use href="#i-chevron" /></svg>
+                  </div>
                 </div>
               </div>
             </div>

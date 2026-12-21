@@ -6,6 +6,7 @@ import {
   state,
   closeLightbox,
   openRefine,
+  editVideo,
   downloadItem,
   copyPrompt,
   reuseParams,
@@ -20,13 +21,14 @@ const info = computed(() => {
   const styleLabel = state.styles.find((s) => s.id === item.params?.style)?.label || '';
   const ratioLabel = item.params?.ratio === 'source' ? '原图尺寸' : item.params?.ratio || '—';
   const refined = Boolean(item.params?.refine);
-  const seedCfg = item.kind === 'video' ? state.config?.video : state.config?.image;
-  const seedRecordOnly = Boolean(item.params?.seed) && seedCfg?.supports?.seed === false;
+  const prompt = item.prompt || item.params?.prompt || '';
+  const negativePrompt = item.negativePrompt || item.params?.negativePrompt || '';
+  const modelName = (item.provider || '—').replace(/^[^·]+·\s*/, '');
   const rows = [
     ['名称', fileNameOf(item)],
     ['模式', modeLabelOf(item)],
     ...(refined ? [['方式', '基于已有作品继续修改']] : []),
-    ['场景', item.mock ? '模拟构图' : item.provider || '—'],
+    ['场景', item.mock ? '模拟构图' : modelName],
     ['画幅', ratioLabel],
     ...(styleLabel && styleLabel !== '保持原样' ? [['风格', styleLabel]] : []),
     item.kind === 'video'
@@ -34,7 +36,7 @@ const info = computed(() => {
       : ['尺寸', `${item.width} × ${item.height}`],
     ['种子', item.params?.seed || '随机'],
   ];
-  return { item, rows, refined, seedRecordOnly, canRefine: item.kind !== 'video' };
+  return { item, rows, refined, prompt, negativePrompt, canRefine: item.kind !== 'video' };
 });
 </script>
 
@@ -51,33 +53,38 @@ const info = computed(() => {
       <div v-if="info" class="lightbox-side">
         <div class="lightbox-meta">
           <div>
-            <p class="meta-title">提示词</p>
-            <div class="meta-prompt">{{ info.item.prompt || '无' }}</div>
+            <div class="meta-title meta-prompt-head">
+              <span>提示词</span>
+              <button type="button" class="icon-btn" title="复制提示词" aria-label="复制提示词" :disabled="!info.prompt" @click="copyPrompt(info.item)">
+                <svg class="ic"><use href="#i-copy" /></svg>
+              </button>
+            </div>
+            <div class="meta-prompt">{{ info.prompt || '无' }}</div>
           </div>
-          <div v-if="info.item.negativePrompt">
-            <p class="meta-title">负向提示词</p>
-            <div class="meta-prompt">{{ info.item.negativePrompt }}</div>
+          <div v-if="info.negativePrompt">
+            <div class="meta-title meta-prompt-head">
+              <span>负向提示词</span>
+              <button type="button" class="icon-btn" title="复制负向提示词" aria-label="复制负向提示词" @click="copyPrompt(info.item, 'negativePrompt')">
+                <svg class="ic"><use href="#i-copy" /></svg>
+              </button>
+            </div>
+            <div class="meta-prompt">{{ info.negativePrompt }}</div>
           </div>
           <div class="meta-list">
             <div v-for="[k, v] in info.rows" :key="k"><span>{{ k }}</span><b>{{ v }}</b></div>
           </div>
-          <p v-if="info.seedRecordOnly" class="meta-note">
-            种子是本次生成的记录值。当前模型不支持固定种子，填入相同种子再次生成，画面仍会随机变化。
-          </p>
         </div>
 
         <div class="lightbox-actions">
+          <button v-if="info.item.kind === 'video' && !info.item.frames?.length" type="button" class="solid" @click="editVideo(info.item)"><svg class="ic"><use href="#i-edit" /></svg>编辑视频</button>
           <button v-if="info.canRefine" type="button" class="solid" @click="openRefine(info.item)">
             <svg class="ic"><use href="#i-edit" /></svg>继续修改这张图
           </button>
           <button type="button" :class="{ solid: !info.canRefine }" @click="downloadItem(info.item)">
-            <svg class="ic"><use href="#i-download" /></svg>下载原图
+            <svg class="ic"><use href="#i-download" /></svg>{{ info.item.kind === 'video' ? '下载视频' : '下载原图' }}
           </button>
           <button v-if="!info.refined" type="button" @click="reuseParams(info.item)">
             <svg class="ic"><use href="#i-refresh" /></svg>用同样参数再来一张
-          </button>
-          <button type="button" @click="copyPrompt(info.item)">
-            <svg class="ic"><use href="#i-copy" /></svg>复制提示词
           </button>
           <button v-if="state.lightbox.source === 'history'" type="button" class="danger" @click="deleteLightboxFromHistory">
             <svg class="ic"><use href="#i-trash" /></svg>从历史记录删除

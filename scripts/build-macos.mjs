@@ -14,6 +14,7 @@ import { once } from 'node:events';
 import { build as buildBackend } from 'esbuild';
 import { build as buildFrontend } from 'vite';
 import sharp from 'sharp';
+import { copyVideoRuntime } from './video-runtime.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BUILD_DIR = path.join(ROOT, 'build', 'macos');
@@ -124,6 +125,7 @@ for (const name of [
 }
 
 cpSync(path.join(ROOT, 'dist'), path.join(RESOURCES_DIR, 'dist'), { recursive: true });
+copyVideoRuntime(RESOURCES_DIR);
 const skillsPath = path.join(RESOURCES_DIR, 'skills');
 mkdirSync(skillsPath, { recursive: true });
 cpSync(path.join(ROOT, 'skills', 'gpt-images'), path.join(skillsPath, 'gpt-images'), { recursive: true });

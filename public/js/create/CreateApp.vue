@@ -155,6 +155,8 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKeydown));
       </div>
     </div>
     <div class="topbar-right">
+      <a class="ghost-btn" href="/video" title="裁剪、拼接、配乐与文字">视频编辑</a>
+      <a class="ghost-btn" href="/image" title="直接编辑本地图片">图片编辑</a>
       <span class="provider-badge" :class="badge.cls" :title="badge.title">
         <span class="dot"></span><span>{{ badge.text }}</span>
       </span>

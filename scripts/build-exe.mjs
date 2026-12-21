@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { build } from 'esbuild';
 import sharp from 'sharp';
+import { copyVideoRuntime } from './video-runtime.mjs';
 import { NtExecutable, NtExecutableResource } from 'pe-library';
 import { Data, Resource } from 'resedit';
 
@@ -15,6 +16,8 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BUILD_DIR = path.join(ROOT, 'build');
 const DIST_DIR = path.join(ROOT, 'dist');
 const RELEASE_DIR = path.join(ROOT, 'release', 'Tatum');
+const RELEASE_DATA_DIR = path.join(RELEASE_DIR, 'data');
+const PRESERVED_DATA_DIR = path.join(BUILD_DIR, 'release-data-preserved');
 const SEA_FUSE = 'NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2';
 const VITE_BIN = path.join(ROOT, 'node_modules', 'vite', 'bin', 'vite.js');
 const POSTJECT_BIN = path.join(ROOT, 'node_modules', 'postject', 'dist', 'cli.js');
@@ -95,8 +98,19 @@ writeFileSync(
 run('生成 SEA blob', process.execPath, ['--experimental-sea-config', seaConfig], { stdio: 'inherit' });
 ensureFile(seaBlob, 'SEA blob 生成失败');
 
-// 4. 复制 node.exe 并注入 blob
+// 4. 复制 node.exe 并注入 blob，再嵌入图标资源
 const exePath = path.join(BUILD_DIR, 'Tatum.exe');
+copyFileSync(process.execPath, exePath);
+if (!existsSync(POSTJECT_BIN)) fail('未找到 postject，请先执行 npm install');
+run(
+  '注入 SEA blob（postject）',
+  process.execPath,
+  [POSTJECT_BIN, exePath, 'NODE_SEA_BLOB', seaBlob, '--sentinel-fuse', SEA_FUSE, '--overwrite'],
+  { stdio: 'inherit' }
+);
+ensureFile(exePath, '可执行文件生成失败');
+
+// 先注入 SEA 再改 PE 资源：新版 Node 的 exe 经 resedit 重写后，postject 会因重定位表越界而失败。
 console.log('\n[build:exe] 从项目 logo 生成并嵌入 Windows 图标');
 const iconFile = new Data.IconFile();
 for (const size of [16, 24, 32, 48, 64, 128, 256]) {
@@ -108,8 +122,7 @@ for (const size of [16, 24, 32, 48, 64, 128, 256]) {
 }
 writeFileSync(path.join(BUILD_DIR, 'tatum.ico'), Buffer.from(iconFile.generate()));
 
-// 先写入图标资源再注入 SEA，避免后续资源编辑破坏 SEA 数据。
-const executable = NtExecutable.from(readFileSync(process.execPath), { ignoreCert: true });
+const executable = NtExecutable.from(readFileSync(exePath), { ignoreCert: true });
 const resources = NtExecutableResource.from(executable);
 const iconGroups = Resource.IconGroupEntry.fromEntries(resources.entries);
 for (const group of iconGroups.length ? iconGroups : [{ id: 1, lang: 1033 }]) {
@@ -122,17 +135,15 @@ for (const group of iconGroups.length ? iconGroups : [{ id: 1, lang: 1033 }]) {
 }
 resources.outputResource(executable);
 writeFileSync(exePath, Buffer.from(executable.generate()));
-if (!existsSync(POSTJECT_BIN)) fail('未找到 postject，请先执行 npm install');
-run(
-  '注入 SEA blob（postject）',
-  process.execPath,
-  [POSTJECT_BIN, exePath, 'NODE_SEA_BLOB', seaBlob, '--sentinel-fuse', SEA_FUSE, '--overwrite'],
-  { stdio: 'inherit' }
-);
 ensureFile(exePath, '可执行文件生成失败');
 
 // 5. 组装 release/Tatum
 console.log('\n[build:exe] 组装运行目录 release/Tatum');
+// Keep local API settings and batch state when rebuilding the executable. The
+// release directory is regenerated on every build, but user data belongs to
+// the user and must survive code updates.
+if (existsSync(PRESERVED_DATA_DIR)) safeRemove(PRESERVED_DATA_DIR);
+if (existsSync(RELEASE_DATA_DIR)) cpSync(RELEASE_DATA_DIR, PRESERVED_DATA_DIR, { recursive: true });
 if (existsSync(RELEASE_DIR)) safeRemove(RELEASE_DIR);
 mkdirSync(RELEASE_DIR, { recursive: true });
 copyFileSync(exePath, path.join(RELEASE_DIR, 'Tatum.exe'));
@@ -158,7 +169,12 @@ for (const pkg of runtimePackages) {
   cpSync(src, path.join(RELEASE_DIR, 'node_modules', ...pkg.split('/')), { recursive: true });
 }
 
+copyVideoRuntime(RELEASE_DIR);
 mkdirSync(path.join(RELEASE_DIR, 'data'), { recursive: true });
+if (existsSync(PRESERVED_DATA_DIR)) {
+  cpSync(PRESERVED_DATA_DIR, path.join(RELEASE_DIR, 'data'), { recursive: true });
+  safeRemove(PRESERVED_DATA_DIR);
+}
 writeFileSync(
   path.join(RELEASE_DIR, '使用说明.txt'),
   [
@@ -168,7 +184,7 @@ writeFileSync(
     '2. 首次使用请点右上角齿轮，填写兼容图片与视频接口的 API Key、地址与模型 ID。',
     '3. 配置保存在同级 data/ 目录（data/settings.json），自定义 Skill 保存在 skills/ 目录。',
     '4. 运行时请保持命令行窗口开启；关闭该窗口即停止服务。',
-    '5. 请勿单独移动 Tatum.exe，需与同级 dist、skills、node_modules 目录放在一起。',
+    '5. 请勿单独移动 Tatum.exe，需与同级 dist、skills、node_modules、bin、licenses 目录放在一起。',
     '6. 端口被占用时可通过环境变量换端口启动：set PORT=5174 && Tatum.exe',
     '',
   ].join('\r\n')

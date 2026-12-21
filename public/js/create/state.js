@@ -7,6 +7,19 @@ import { fetchConfig, createTask, pollTask, fetchSettings, saveSettings, createS
 import * as db from '../store.js';
 import * as saver from '../saver.js';
 import { stamp, extFromMime, downloadUrl, copyText } from '../ui.js';
+import { uploadVideoAsset } from '../video/api.js';
+import { normalizeVideoResolution } from '../video-models.js';
+
+export async function editVideo(item) {
+  if (item.kind !== 'video' || item.frames?.length) return;
+  toast('正在导入编辑器…');
+  try {
+    const response = item.blob ? null : await fetch(item.url);
+    if (response && !response.ok) throw new Error('读取视频失败');
+    const asset = await uploadVideoAsset(item.blob || await response.blob(), fileNameOf(item));
+    window.location.assign(`/video?asset=${asset.id}`);
+  } catch (e) { toast(e.message || '导入失败', 'error'); }
+}
 
 /* ============================================================
    常量
@@ -144,7 +157,7 @@ export const state = reactive({
   skill: '',
   skillStyle: '',
   skills: [], // 由 /api/config 提供：本地 skills/ 目录加载的提示词 Skill
-  count: 2,
+  count: 1,
   seed: '',
   strength: 0.65,
   resolution: '720p',
@@ -177,8 +190,8 @@ export const state = reactive({
     saving: false,
     picking: false,
     form: {
-      image: emptySettingsForm(),
-      video: emptySettingsForm(),
+      image: { ...emptySettingsForm(), quality: 'high' },
+      video: { ...emptySettingsForm(), resolution: '720p' },
     },
   },
 });
@@ -211,7 +224,10 @@ export function toast(message, type = 'info') {
 }
 
 /* ============================================================
-   草稿持久化（IndexedDB kv 仓，键 form-draft）
+   表单草稿
+
+   首页不再自动恢复或保存表单草稿。此前的草稿会在启动时清除，避免
+   刷新/HMR 后用旧参数和参考图覆盖用户正在编辑的内容。
    ============================================================ */
 
 const DRAFT_KEY = 'form-draft';
@@ -267,35 +283,23 @@ function draftPayload() {
 }
 
 function scheduleDraftSave() {
-  if (!draft.ready || draft.paused) return;
-  clearTimeout(draft.timer);
-  draft.timer = setTimeout(saveDraft, DRAFT_DEBOUNCE);
+  // 草稿持久化已关闭，保留函数名以兼容现有 watch 调用。
 }
 
 async function saveDraft() {
-  draft.timer = null;
-  if (draft.paused) return;
-  try {
-    const json = JSON.stringify(draftPayload());
-    if (json === draft.lastJson) return;
-    draft.lastJson = json;
-    await db.setPref(DRAFT_KEY, json);
-  } catch {
-    // 无痕模式 / 配额不足时静默降级
-    draft.lastJson = '';
-  }
+  // 草稿持久化已关闭。
 }
 
 async function restoreDraft() {
-  let raw = null;
   try {
-    raw = await db.getPref(DRAFT_KEY);
+    // 清理旧版本遗留的表单草稿，但保留历史作品、模型配置和保存路径。
+    await db.delPref(DRAFT_KEY);
   } catch {
-    raw = null;
+    // IndexedDB 不可用时静默继续，页面仍可正常使用。
   }
-  if (!applyStoredDraft(raw)) {
-    draft.lastJson = JSON.stringify(draftPayload());
-  }
+  draft.loaded = false;
+  draft.meaningful = false;
+  draft.lastJson = '';
   draft.ready = true;
 }
 
@@ -365,10 +369,10 @@ export async function resetParams() {
   state.style = 'none';
   state.skill = '';
   state.skillStyle = '';
-  state.count = 2;
+  state.count = 1;
   state.seed = '';
   state.strength = 0.65;
-  state.resolution = normalizeResolution('720p');
+  state.resolution = normalizeResolution(state.config?.video?.defaultResolution || '720p');
   state.duration = clampDuration(state.config?.video?.duration?.default ?? 5);
   state.refImages = [];
   state.refDims = [];
@@ -385,9 +389,7 @@ export async function resetParams() {
   syncSizeInputs();
   draft.paused = false;
   try {
-    const json = JSON.stringify(draftPayload());
-    draft.lastJson = json;
-    await db.setPref(DRAFT_KEY, json);
+    await db.delPref(DRAFT_KEY);
   } catch {
     // 忽略存储异常
   }
@@ -504,6 +506,9 @@ export function sizeNote() {
 }
 
 export function perRefHint() {
+  if (state.mode === 'image2image') {
+    return '勾选后将参考每张图片生成独立的新图片，如不勾选，多张参考图会融合生成为一张新图片。';
+  }
   if (state.refImages.length > 1) {
     return `每张参考图各生成一张（共 ${state.refImages.length} 张）；画幅选「原图尺寸」时，各自按自己的原尺寸输出`;
   }
@@ -900,9 +905,22 @@ export function onResetClick() {
 
 const MAX_SIDE = 1536;
 
-async function prepareImage(file) {
+function readImageFile(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(new Error('图片读取失败'));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function prepareImage(file, preserveOriginal = false) {
   if (!file.type.startsWith('image/')) throw new Error('请上传图片文件');
   if (file.size > 25 * 1024 * 1024) throw new Error('图片超过 25MB，请先压缩');
+  // 保留原始 PNG/WebP 字节，让服务端可以恢复原尺寸和完整 alpha。
+  if (preserveOriginal && ['image/png', 'image/webp'].includes(file.type)) {
+    return { dataUrl: await readImageFile(file) };
+  }
   try {
     const bitmap = await createImageBitmap(file);
     const scale = Math.min(1, MAX_SIDE / Math.max(bitmap.width, bitmap.height));
@@ -919,12 +937,7 @@ async function prepareImage(file) {
     return { dataUrl: canvas.toDataURL(mime, 0.92), width: w, height: h, originalWidth, originalHeight };
   } catch {
     return {
-      dataUrl: await new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(reader.result);
-        reader.onerror = () => reject(new Error('图片读取失败'));
-        reader.readAsDataURL(file);
-      }),
+      dataUrl: await readImageFile(file),
     };
   }
 }
@@ -960,7 +973,7 @@ export async function addFiles(kind, files) {
       }
       const picked = Array.from(files).slice(0, room);
       for (const file of picked) {
-        const prepared = await prepareImage(file);
+        const prepared = await prepareImage(file, true);
         const dims =
           prepared.originalWidth && prepared.originalHeight
             ? { width: prepared.originalWidth, height: prepared.originalHeight }
@@ -994,7 +1007,8 @@ export function removeFrame() {
 export async function loadConfig() {
   try {
     const config = await fetchConfig();
-    const prevDurationRange = state.config?.video?.duration || null;
+    const previousVideo = state.config?.video;
+    const prevDurationRange = previousVideo?.duration || null;
     state.config = config;
     state.configError = false;
 
@@ -1009,9 +1023,11 @@ export async function loadConfig() {
       // 范围变化后快捷按钮与输入框由模板响应式更新，这里只需确保值合法
       state.duration = clampDuration(state.duration);
     }
-    // 切换视频模型后，若当前分辨率不在新模型支持档位内（如 fast/mini 不支持 4K）则回退 720p
-    const normalizedRes = normalizeResolution(state.resolution);
-    if (normalizedRes !== state.resolution) state.resolution = normalizedRes;
+    // 模型或默认质量变化时应用新设置，其他配置刷新保留单次任务的分辨率选择。
+    const videoDefaultChanged = !previousVideo ||
+      previousVideo.model !== config.video?.model ||
+      previousVideo.defaultResolution !== config.video?.defaultResolution;
+    state.resolution = normalizeResolution(videoDefaultChanged ? config.video?.defaultResolution : state.resolution);
 
     const cap = Math.max(1, Number(config.maxRefImages) || 10);
     if (cap !== state.maxRef) {
@@ -1136,6 +1152,10 @@ function addPlaceholder(size) {
   return id;
 }
 
+function addPlaceholders(count, size) {
+  return Array.from({ length: Math.max(1, Number(count) || 1) }, () => addPlaceholder(size));
+}
+
 function updatePlaceholder(id, info) {
   const ph = state.placeholders.find((p) => p.id === id);
   const progress = Math.max(0, Math.min(100, Number(info.progress) || 0));
@@ -1146,6 +1166,10 @@ function updatePlaceholder(id, info) {
 function removePlaceholder(id) {
   const i = state.placeholders.findIndex((p) => p.id === id);
   if (i >= 0) state.placeholders.splice(i, 1);
+}
+
+function removePlaceholders(ids) {
+  ids.forEach(removePlaceholder);
 }
 
 function setBusy(busy) {
@@ -1308,13 +1332,17 @@ export async function generate() {
   }
   const kind = state.mode;
   const params = buildParams();
-  const phId = addPlaceholder();
+  const perReference = state.mode === 'image2image' && state.perRef;
+  const expectedCount = perReference ? Math.max(1, state.refImages.length) : Math.max(1, state.count || 1);
+  const placeholderIds = perReference
+    ? state.refImages.map((_, index) => addPlaceholder(state.refDims[index] ? [state.refDims[index].width, state.refDims[index].height] : undefined))
+    : addPlaceholders(expectedCount);
   setBusy(true);
   try {
     const { taskId } = await createTask(kind, params);
-    const result = await pollTask(taskId, (info) => updatePlaceholder(phId, info));
+    const result = await pollTask(taskId, (info) => placeholderIds.forEach((id) => updatePlaceholder(id, info)));
     if (result.status !== 'succeeded') throw new Error(result.error || '生成失败');
-    removePlaceholder(phId);
+    removePlaceholders(placeholderIds);
     const items = await Promise.all(
       (result.items || []).map(async (raw) => {
         const item = normalizeItem(raw, params, kind);
@@ -1325,7 +1353,7 @@ export async function generate() {
     acceptItems(items);
     toast(`已生成 ${items.length} 个作品`, 'ok');
   } catch (err) {
-    removePlaceholder(phId);
+    removePlaceholders(placeholderIds);
     toast(err.message || '生成失败', 'error');
   } finally {
     setBusy(false);
@@ -1435,9 +1463,11 @@ export async function downloadItem(item) {
   downloadUrl(item.url, filename);
 }
 
-export async function copyPrompt(item) {
-  const ok = await copyText(item.prompt || '');
-  toast(ok ? '提示词已复制' : '复制失败', ok ? 'ok' : 'error');
+export async function copyPrompt(item, field = 'prompt') {
+  const text = item[field] || item.params?.[field] || '';
+  const label = field === 'negativePrompt' ? '负向提示词' : '提示词';
+  const ok = await copyText(text);
+  toast(ok ? label + '已复制' : '复制失败', ok ? 'ok' : 'error');
 }
 
 /* ============================================================
@@ -1481,7 +1511,7 @@ async function itemToRefBase(item) {
     prepared = await rasterizeSvgBlob(blob);
   } else {
     const file = blob.type ? blob : new File([blob], 'base.png', { type: item.mime || 'image/png' });
-    prepared = await prepareImage(file);
+    prepared = await prepareImage(file, true);
     if (!prepared.originalWidth || !prepared.originalHeight) {
       const dims =
         (await measureDataUrl(prepared.dataUrl)) || { width: item.width || 1024, height: item.height || 1024 };
@@ -1576,19 +1606,19 @@ export async function runRefine() {
   const dims = [base.originalWidth, base.originalHeight];
   closeRefine();
 
-  const phId = addPlaceholder(dims);
+  const placeholderIds = addPlaceholders(state.refine.count, dims);
   setBusy(true);
   try {
     const { taskId } = await createTask('image2image', jobParams);
-    const result = await pollTask(taskId, (info) => updatePlaceholder(phId, info));
+    const result = await pollTask(taskId, (info) => placeholderIds.forEach((id) => updatePlaceholder(id, info)));
     if (result.status !== 'succeeded') throw new Error(result.error || '修改失败');
-    removePlaceholder(phId);
+    removePlaceholders(placeholderIds);
     const items = (result.items || []).map((raw) => normalizeItem(raw, metaParams, 'image2image', dims));
     if (!items.length) throw new Error('未返回任何结果');
     acceptItems(items);
     toast(`已生成 ${items.length} 个修改结果`, 'ok');
   } catch (err) {
-    removePlaceholder(phId);
+    removePlaceholders(placeholderIds);
     toast(err.message || '修改失败', 'error');
   } finally {
     setBusy(false);
@@ -1836,6 +1866,8 @@ function fillSettingsForm(mode, data) {
   form.configured = Boolean(d.configured);
   form.hint = d.hint || '';
   form.model = savedModel;
+  if (mode === 'image') form.quality = d.imageQuality || 'high';
+  if (mode === 'video') form.resolution = normalizeVideoResolution(d.videoResolution, savedModel);
   form.defaultBaseUrl = data?.providers?.find((p) => p.id === pid)?.defaultBaseUrl || '';
 }
 
@@ -1881,8 +1913,12 @@ export async function applySettings() {
     return;
   }
   const payload = {
-    image: { provider: 'openai', model: imageModel },
-    video: { provider: 'ark', model: videoModel },
+    image: { provider: 'openai', model: imageModel, quality: state.settings.form.image.quality },
+    video: {
+      provider: 'ark',
+      model: videoModel,
+      resolution: normalizeVideoResolution(state.settings.form.video.resolution, videoModel),
+    },
     providers: {
       openai: { apiKey: state.settings.form.image.apiKey.trim(), baseUrl: state.settings.form.image.baseUrl.trim() },
       ark: { apiKey: state.settings.form.video.apiKey.trim(), baseUrl: state.settings.form.video.baseUrl.trim() },
@@ -1964,13 +2000,4 @@ export async function initCreateState() {
   await loadRail();
   await initSaveLocation();
 
-  if (draft.loaded) {
-    if (isVideoMode() && state.config && !state.config.supports.video) {
-      state.mode = 'text2image';
-      setRatio(state.ratios.text2image);
-      syncSizeInputs();
-    }
-    await hydrateRefDims();
-    if (draft.meaningful) toast('已恢复上次的参数与参考图', 'ok');
-  }
 }

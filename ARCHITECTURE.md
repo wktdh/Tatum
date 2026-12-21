@@ -11,9 +11,9 @@ Tatum 是一个**本机运行的本地网页应用**：一个 Node 进程同时�
 | --- | --- | --- |
 | 运行时 | Node.js 18+（ESM） | 用到内置 `fetch`、`FormData`、`crypto.randomUUID` |
 | 后端 HTTP | 原生 `http` 模块，手写路由 | `server.mjs` 内按 `pathname` + `method` 顺序判断；**无 Express** |
-| 第三方依赖 | 后端零依赖；前端仅有 `vue` + 构建期 `vite`、`@vitejs/plugin-vue` | 变更前先 `npm install`（生成 `node_modules/`、`package-lock.json`） |
+| 第三方依赖 | 后端 `sharp`、`ffmpeg-static`、`@ffprobe-installer/ffprobe`；前端 `vue` + 构建期 `vite`、`@vitejs/plugin-vue` | sharp 处理图片；FFmpeg/FFprobe 作为独立进程执行本机视频编辑与探测；安装时下载平台二进制 |
 | 前端框架 | **Vue 3**（`<script setup>` 单文件组件） | 创作页（`public/js/create/`）与批量处理页（`public/js/batch/`）均已迁移 |
-| 前端构建 | **Vite 5**，root = `public/`，多页入口 `index.html` + `batch.html` | 产物 `dist/`（已 gitignore），由 `server.mjs` 托管 |
+| 前端构建 | **Vite 5**，root = `public/`，多页入口 `index.html` + `batch.html` + `video.html` | 产物 `dist/`（已 gitignore），由 `server.mjs` 托管 |
 | 本地存储（浏览器） | IndexedDB | 作品记录 + 偏好键值（`public/js/store.js`） |
 | 本地存储（服务端） | JSON 文件 | `data/settings.json`（界面保存的配置）、`data/batch.json`（批量队列状态） |
 | 配置来源 | `.env` 兜底，`data/settings.json` 优先 | 见 §4.2 |
@@ -21,10 +21,10 @@ Tatum 是一个**本机运行的本地网页应用**：一个 Node 进程同时�
 | 提示词 Skill | `skills/<id>/SKILL.md` + `lib/skills.mjs` | 只读取 Markdown 作为提示词方法（不执行脚本）；`buildImagePrompt()` 统一组装最终提示词；支持从创作页描述/参数生成 `skills/custom-*/SKILL.md` |
 | 系统集成 | 本地服务调系统文件夹选择框 | Windows 下由 PowerShell + WinForms 完成 |
 | 图标 | Phosphor Icons v2.1.1（MIT）内联 SVG sprite | `scripts/sync-icons.mjs` 生成，勿手改 |
-| 测试 / Lint | 无 | 改动后靠 `node --check` / `npm run build` + 实际运行验证 |
+| 测试 / Lint | 视频集成测试 | `npm run test:video` + `node --check` / `npm run build` + 实际运行验证 |
 | 桌面打包 | Windows Node SEA（`npm run build:exe`）；macOS Node SEA + SwiftUI 启动器（`npm run build:dmg`，macOS runner） | Windows 产物 `release/Tatum/`；macOS 产物 Apple Silicon / Intel DMG。macOS 启动器把可更新页面、默认 Skill 与用户数据分别保存在 `~/Library/Application Support/Tatum`，运行时使用应用包内对应架构的 Node 与 sharp |
 
-**关于依赖边界**：后端保持零第三方依赖（复制 `server.mjs`、`lib/`、`providers/` 即可运行）；前端自 Vue 3 迁移起需要 `npm install` 与构建步骤，`dist/` 是运行产物。若确有必要在后端引入新依赖，先在本文更新技术栈表并说明理由。
+**关于依赖边界**：后端 HTTP 与任务调度使用 Node 内置模块，图片处理依赖 sharp，视频处理依赖平台 FFmpeg/FFprobe 二进制，不向客户端暴露任意命令或本机文件路径。前端需要 `npm install` 与构建步骤，`dist/` 是运行产物。
 
 ## 2. 目录结构
 
@@ -55,7 +55,8 @@ tatum/
 ├── public/                 前端源码目录（同时是 Vite root）
 │   ├── index.html          创作页 + 内联图标 sprite + `#app` 挂载点
 │   ├── batch.html          批量处理页：自带图标 sprite + `#app` 挂载点
-│   ├── styles.css          全站样式（约 2350 行，含创作页与批量页；Vue 组件模板复用同一套类名）
+│   ├── styles.css          创作页、批量页及全站基础样式
+│   ├── common.css          跨页面公共外壳样式：导航链接、品牌链接与编辑入口按钮
 │   ├── tatum-logo.png      品牌图标（Vite 按资源引用打包）
 │   └── js/
 │       ├── create/
@@ -85,7 +86,7 @@ tatum/
   - Vite dev server 监听 5173（`TATUM_WEB_PORT` 可覆盖），提供页面与 HMR，`/api/*` 代理到 `127.0.0.1:5174`；
   - `node --watch server.mjs` 监听 5174（由 `TATUM_API_PORT` 传给 Vite 配置），只承担 API；改 `server.mjs`、`lib/`、`providers/` 自动重启。
   - 浏览器始终访问 `http://localhost:5173`，页面里的接口仍写相对路径 `/api/...`，源端口不变（IndexedDB 数据不丢）。
-- 前端两个页面：`/`（创作页，`public/index.html` 挂载 Vue 根组件 `public/js/create/CreateApp.vue`）、`/batch`（批量页，Vue 3 单文件组件 `public/js/batch/BatchApp.vue`；干净地址由服务端与 Vite 中间件把 `/batch` 映射到 `batch.html`，`/batch.html`、`/index.html` 301 到干净地址）。Vite 以 `public/` 为 root，两个 HTML 作为多页入口一起构建到 `dist/`。
+- 前端页面：`/`（创作页，`public/index.html` 挂载 Vue 根组件 `public/js/create/CreateApp.vue`）、`/batch`（批量页，Vue 3 单文件组件 `public/js/batch/BatchApp.vue`；干净地址由服务端与 Vite 中间件把 `/batch` 映射到 `batch.html`，`/batch.html`、`/index.html` 301 到干净地址）。Vite 以 `public/` 为 root，三个 HTML（含 `video.html` 视频编辑页）作为多页入口一起构建到 `dist/`。
 - 热更新由 Vite HMR 承担；后端重启由 `node --watch` 承担。旧的 SSE 热更新（`/api/dev/events`、`public/js/hmr.js`）已移除，服务端不再监听 `public/` 文件变化。
 - 生成任务与批量进度均**只存在进程内存**，服务重启即丢进行中的任务（已生成的磁盘文件不受影响）。
 
@@ -263,7 +264,7 @@ lib/batch.mjs：递归扫描输入目录 → 并发工作池（2–10，默认 6
 - 图片适配器按 OpenAI Images API 的请求与响应格式工作，模型 ID 与接口地址由用户填写。API 兼容服务实际支持的编辑参数与尺寸档位可能不同。
 - 方舟不支持参考强度参数；视频时长范围按模型 ID 推断，第三方中转可能更窄，以接口报错为准。
 - 系统文件夹选择框仅 Windows 支持，批量处理的输入目录也可直接粘贴本机绝对路径。
-- 前端两个页面均已是 Vue 3 单文件组件（创作页 `public/js/create/`、批量页 `public/js/batch/`）；创作页采用「共享 reactive state + 组件只读渲染」的组织方式，新增交互优先改 `state.js` 动作而不是在组件里操作 DOM。
+- 前端页面均为 Vue 3 单文件组件（创作页 `public/js/create/`、批量页 `public/js/batch/`、视频编辑页 `public/js/video/`）；创作页采用「共享 reactive state + 组件只读渲染」的组织方式，新增交互优先改 `state.js` 动作而不是在组件里操作 DOM。
 - 前端源码改动后：开发模式由 Vite 即时生效；生产模式必须重新 `npm run build`，否则 `dist/` 仍是旧版本。`vite.config.js` 中 `emptyOutDir: false` 是规避本机回收站删除钩子超时（`[safe-delete] ETIMEDOUT`）；需要干净产物时先手动删除 `dist/` 再构建。
 - 服务器路由为手写 `if` 链、`server.mjs` 近千行、`styles.css` 近 2350 行；创作页 `state.js` 约 1000 行承担全部业务逻辑，组件只做展示与事件转发。这是当前已接受的形态，局部改动请遵循上文约定，不要顺手重排无关代码。
 
@@ -273,3 +274,22 @@ lib/batch.mjs：递归扫描输入目录 → 并发工作池（2–10，默认 6
 2. 作品历史只存 IndexedDB，前端不直连厂商，本机接口必须带鉴权头，密钥不明文外泄。
 3. 改动涉及结构、约定、技术栈时，更新本文件与 README 对应描述。
 4. `data/` 与 `.env` 属于运行期数据，不纳入文档示例或提交内容。
+
+## 图片编辑（本机 Canvas）
+
+`public/image.html` 挂载 `public/js/image-editor/ImageEditorApp.vue`，页面通过 `/image` 提供，和 `/video` 同属独立的 Vue 页面。图片在浏览器中读取、处理与导出，不上传服务器，也不依赖模型。
+
+- `components/AdjustmentsPanel.vue` 管理局部影像参数，`MarkupPanel.vue` 管理文字和图形标注，`ExportPanel.vue` 管理格式和压缩质量；画布、裁剪、变换、尺寸和历史记录由 `ImageEditorApp.vue` 管理。
+- 绘制管线以源位图为基础应用方向、裁剪、尺寸、色彩调整、画布底色、取样修复笔刷、取样区域填补与标注。修复点和路径随编辑参数进入撤销历史，导出重新渲染且隐藏编辑选择框。PNG、JPEG、WebP 使用 Canvas 编码；JPEG/WebP 质量由导出面板传入。
+- 本机内存与 Canvas 资源限制将单张图像/画布限制为 2400 万像素。撤销历史保存编辑参数，最多 40 步；源文件保持不变。
+
+## 视频编辑（本机 FFmpeg）
+
+- 页面 `/video`：`public/video.html` + `public/js/video/VideoApp.vue`，与创作页、批量页共用设计令牌。`api.js` 封装视频请求，也由生成/历史视频的“编辑视频”操作复用。
+- `lib/video.mjs`：`createVideoEditor(ROOT)` 管理素材上传、FFprobe 探测、磁盘元数据、串行导出队列、进度、取消及 Range 媒体读取。素材保存在 `data/video/<UUID>`，旁边的 JSON 保存探测信息，导出同样作为新素材保存；不接受客户端文件路径或 FFmpeg 滤镜。
+- `GET /api/video/capabilities` 检查引擎；`GET/POST /api/video/assets` 列出/流式上传（单文件 2 GB）；`GET/HEAD /api/video/assets/:id/media` 提供播放器读取和 Range；`GET .../download` 下载。
+- `POST /api/video/exports` 创建导出；`GET/DELETE /api/video/exports/:id` 查看/取消。非媒体接口要求 loopback 和 `x-tatum-local: 1`；媒体接口使用已登记 UUID，限制本机读取和跨站访问。
+- 每个项目最多 30 个片段、10 条文字，成片最长 4 小时。顺序执行 trim / setpts / atempo / transpose / flip / scale / pad 或 crop / concat，再混合循环配乐及叠加文字。中文文字通过 sharp 将 SVG 转成 PNG，避免 drawtext 字体路径和转义差异。输出 H.264 yuv420p、AAC、30 fps、faststart MP4。
+- 即时片段预览为选取内容和方向/画幅示意；完整预览调用相同导出流程，以 360p 短边生成。配乐、文字、拼接效果以渲染成片为准。浏览器草稿存 localStorage，文件存磁盘，服务重启保留素材和成片但停止进行中的导出。
+- `scripts/video-runtime.mjs` 在 Windows/macOS SEA 旁复制 `bin/ffmpeg`、`bin/ffprobe` 及 `licenses/ffmpeg/`。引擎路径从 `process.execPath` 解析，不受 macOS 用户数据根目录影响；开发运行时从 npm 包解析。引擎以独立子进程调用，随包保留 GPL 许可证和构建/源码信息。
+- `npm run test:video` 生成真实测试素材，验证裁剪、拼接、变速、画幅、中文文字、配乐、导出取消、持久化及 HTTP Range；不读取真实模型配置或调用模型接口。

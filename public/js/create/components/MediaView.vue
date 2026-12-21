@@ -1,6 +1,6 @@
 <!-- 媒体展示：图片 / 真实视频 / mock 关键帧播放器（卡片与灯箱共用） -->
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 
 const props = defineProps({
   item: { type: Object, required: true },
@@ -10,7 +10,34 @@ const props = defineProps({
 const videoEl = ref(null);
 const frameIndex = ref(0);
 const playing = ref(false);
+const largeSrc = ref(props.item.url);
+let largeObjectUrl = null;
 let timer = null;
+
+async function normalizeLargeImage() {
+  largeSrc.value = props.item.url;
+  if (!props.large || props.item.kind === 'video') return;
+  try {
+    const response = await fetch(props.item.url);
+    const blob = await response.blob();
+    if (!String(blob.type || props.item.mime || '').includes('svg')) return;
+    const objectUrl = URL.createObjectURL(blob);
+    const image = await new Promise((resolve, reject) => {
+      const element = new Image();
+      element.onload = () => resolve(element);
+      element.onerror = reject;
+      element.src = objectUrl;
+    });
+    const canvas = document.createElement('canvas');
+    canvas.width = image.naturalWidth || image.width;
+    canvas.height = image.naturalHeight || image.height;
+    canvas.getContext('2d').drawImage(image, 0, 0);
+    largeSrc.value = canvas.toDataURL('image/png');
+    URL.revokeObjectURL(objectUrl);
+  } catch {
+    // Keep the original URL if a remote image cannot be rasterized locally.
+  }
+}
 
 const isFrames = computed(
   () => props.item.kind === 'video' && Array.isArray(props.item.frames) && props.item.frames.length > 0
@@ -59,9 +86,15 @@ function onVideoLeave() {
 
 onMounted(() => {
   if (isFrames.value && props.large) play();
+  normalizeLargeImage();
 });
 
-onBeforeUnmount(pause);
+watch(() => props.item.url, normalizeLargeImage);
+
+onBeforeUnmount(() => {
+  pause();
+  if (largeObjectUrl) URL.revokeObjectURL(largeObjectUrl);
+});
 </script>
 
 <template>
@@ -93,5 +126,5 @@ onBeforeUnmount(pause);
     @mouseleave="onVideoLeave"
   ></video>
 
-  <img v-else :src="item.url" :alt="item.prompt || '生成作品'" loading="lazy" />
+  <img v-else :src="large ? largeSrc : item.url" :alt="item.prompt || '生成作品'" loading="lazy" />
 </template>

@@ -75,6 +75,11 @@ function onChip(text) {
   appendPromptText(text);
 }
 
+function onCountChange(event) {
+  state.perRef = false;
+  state.count = Number(event.target.value);
+}
+
 function onFilePick(kind, e) {
   const input = e.target;
   if (input.files?.length) addFiles(kind, input.files);
@@ -121,7 +126,7 @@ function clampSeedInput(e) {
         >
           <svg class="ic"><use href="#i-upload" /></svg>
           <strong>上传参考图</strong>
-          <small>JPG / PNG / WebP，自动压缩至 1536px</small>
+          <small>JPG / PNG / WebP</small>
         </div>
         <input ref="refInput" type="file" accept="image/*" multiple hidden @change="onFilePick('ref', $event)" />
       </div>
@@ -215,9 +220,6 @@ function clampSeedInput(e) {
           {{ c }}
         </button>
       </div>
-      <span v-if="state.mode === 'image2image' && state.perRef" class="field-tip">
-        逐张处理：每张参考图单独生成 1 张图。描述请按「单张图」来写（如“更换这个头像的造型”），不要写「3男3女」「共 6 张」这类整套描述；想让脸型、发型、胡须和服装全部重新设计，请明确写“把这张图当作全新角色重新设计，不要保留原图的脸型和发型”；想保留原有服装与配色则直接写明“保留原图服装与配色”。系统会自动追加单张出图与按描述改款的约束。
-      </span>
     </div>
 
     <!-- 负向提示词与画面风格（非视频模式） -->
@@ -372,8 +374,7 @@ function clampSeedInput(e) {
             name="count"
             aria-label="生成数量"
             :value="state.count"
-            :disabled="perRefLocked"
-            @change="state.count = Number($event.target.value)"
+            @change="onCountChange"
           >
             <option v-for="n in 10" :key="n" :value="n">{{ n }} 张</option>
           </select>

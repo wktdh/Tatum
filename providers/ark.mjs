@@ -3,7 +3,8 @@
 //      https://ark.volcengine.com/docs/create-video-generation-task-api
 
 import { RATIOS_2K, ratioSize, urlToDataUrl, sleep, fitSize } from '../lib/media.mjs';
-import { getSetting, isUsableKey } from '../lib/settings.mjs';
+import { getSetting, isUsableKey, getVideoResolution } from '../lib/settings.mjs';
+import { videoResolutionsForModel } from '../public/js/video-models.js';
 
 export const id = 'ark';
 export const label = '方舟兼容生成接口';
@@ -43,12 +44,8 @@ export function videoDuration() {
  * 2.0 fast / mini 与 2.5 flash 仅 480P/720P；2.5 标准版支持 480P/720P/1080P/4K；
  * 1.0 系列与未知模型按 480P/720P/1080P 处理。
  */
-export function videoResolutions() {
-  const id = VIDEO_MODEL().toLowerCase();
-  if (/seedance-2-5|seedance-2\.5|seedance-2/.test(id)) {
-    return /flash|fast|mini|lite/.test(id) ? ['480p', '720p'] : ['480p', '720p', '1080p', '4k'];
-  }
-  return ['480p', '720p', '1080p'];
+export function videoResolutions(model = VIDEO_MODEL()) {
+  return videoResolutionsForModel(model);
 }
 
 export function live() {
@@ -182,7 +179,7 @@ export async function video(params, onProgress = () => {}) {
   const {
     prompt = '',
     ratio = '16:9',
-    resolution = '720p',
+    resolution = getVideoResolution(),
     duration = 5,
     firstFrame = '',
   } = params;

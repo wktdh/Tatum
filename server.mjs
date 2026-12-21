@@ -8,12 +8,13 @@ import { randomUUID, randomInt } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 import { loadEnv } from './lib/env.mjs';
-import { initSettings, saveSetting, settingsView, getSetting, PROVIDER_FIELDS } from './lib/settings.mjs';
+import { initSettings, saveSetting, settingsView, getSetting, PROVIDER_FIELDS, IMAGE_QUALITIES, getVideoResolution } from './lib/settings.mjs';
 import { STYLES, STYLE_IDS } from './lib/styles.mjs';
 import { initSkills, listSkills, normalizeSkillId, buildImagePrompt, createSkill, deleteSkill } from './lib/skills.mjs';
 import { getImageProvider, getVideoProvider, findProvider, providerStatus } from './providers/index.mjs';
 import { dimsFromDataUrl } from './lib/media.mjs';
 import { resizeItemToExact } from './lib/resize.mjs';
+import { createVideoEditor } from './lib/video.mjs';
 import {
   initBatch,
   getBatchStatus,
@@ -35,12 +36,14 @@ loadEnv(ROOT);
 initSettings(ROOT);
 initSkills(ROOT);
 initBatch(ROOT, { getProvider: getImageProvider });
+const videoEditor = createVideoEditor(ROOT);
 
 const PORT = Number(process.env.PORT || 5173);
 // 前端构建产物目录（vite build 输出）：服务端只托管 dist，不再直接托管 public 源码
 const DIST_DIR = path.join(ROOT, 'dist');
-const MAX_BODY = 32 * 1024 * 1024;
 const MAX_REF_IMAGES = 10; // 参考图数量硬上限，具体以服务商能力为准
+// 原始参考图每张上限 25MB，按 base64 开销与 JSON 余量限定请求大小。
+const MAX_BODY = Math.ceil(MAX_REF_IMAGES * 25 * 1024 * 1024 * 4 / 3) + 2 * 1024 * 1024;
 const MAX_IMAGE_COUNT = 10; // 单次生成数量上限
 const SAVE_MAX_BYTES = 512 * 1024 * 1024; // 服务端代写保存文件夹时单个文件上限
 const LOCAL_HEADER = 'x-tatum-local';
@@ -138,7 +141,7 @@ function normalize(params = {}) {
     // 逐张处理：每张参考图单独调用一次模型，各自出图（可各自保持原尺寸）
     perRef: Boolean(params.perRef) && refImages.length > 1,
     strength: Math.max(0.1, Math.min(1, Number(params.strength) || 0.65)),
-    resolution: String(params.resolution || '720p').toLowerCase(),
+    resolution: String(params.resolution || getVideoResolution()).toLowerCase(),
     // 视频时长：这里只做整数与宽松范围校验，具体范围由服务商按当前模型决定（见 runTask）
     duration: Math.max(1, Math.min(60, Math.round(Number(params.duration) || 5))),
     firstFrame: typeof params.firstFrame === 'string' && params.firstFrame.startsWith('data:') ? params.firstFrame : '',
@@ -589,7 +592,7 @@ function settingsPayload() {
 
 /**
  * 设置接口的写入校验：只动白名单字段，地址必须是 http(s)。
- * payload: { image:{provider,model}, video:{provider,model}, providers:{ark:{apiKey,baseUrl}}, clearKeys:[id] }
+ * payload: { image:{provider,model,quality}, video:{provider,model,resolution}, providers:{ark:{apiKey,baseUrl}}, clearKeys:[id] }
  * 同一服务商的密钥与接口地址在图片、视频之间共用，只保存一份。
  */
 function persistSettings(payload = {}) {
@@ -609,6 +612,19 @@ function persistSettings(payload = {}) {
     if (!modelField) throw new Error(`${provider.label} 暂不支持配置${mode === 'image' ? '图片' : '视频'}模型 ID`);
     const model = typeof block.model === 'string' ? block.model.trim() : '';
     if (model) patch[modelField] = model;
+    if (mode === 'image' && block.quality !== undefined) {
+      const quality = String(block.quality).trim().toLowerCase();
+      if (!IMAGE_QUALITIES.includes(quality)) throw new Error('图片质量需选择自动、低、中或高');
+      if (!fields.imageQuality) throw new Error('当前服务商不支持配置图片质量');
+      patch[fields.imageQuality] = quality;
+    }
+    if (mode === 'video' && block.resolution !== undefined) {
+      const resolution = String(block.resolution).trim().toLowerCase();
+      const supported = videoResolutionsList(provider, model || getSetting(fields.videoModel));
+      if (!supported.includes(resolution)) throw new Error('当前视频模型不支持所选分辨率');
+      if (!fields.videoResolution) throw new Error('当前服务商不支持配置视频分辨率');
+      patch[fields.videoResolution] = resolution;
+    }
   };
 
   takeMode(payload.image, 'image');
@@ -658,10 +674,10 @@ function videoDurationRange(provider) {
 }
 
 /** 服务商声明的视频分辨率档位（可导出 videoResolutions 函数或数组）；未声明时按 480p/720p/1080p */
-function videoResolutionsList(provider) {
+function videoResolutionsList(provider, model) {
   let raw = null;
   try {
-    raw = typeof provider?.videoResolutions === 'function' ? provider.videoResolutions() : provider?.videoResolutions;
+    raw = typeof provider?.videoResolutions === 'function' ? provider.videoResolutions(model) : provider?.videoResolutions;
   } catch {}
   const list = Array.isArray(raw) ? raw.map((r) => String(r).toLowerCase()).filter(Boolean) : [];
   const uniq = [...new Set(list)];
@@ -726,6 +742,7 @@ async function runImages(params, provider, report) {
         negativePrompt: params.negativePrompt,
         ratio: ratio === 'source' ? '1:1' : ratio,
         sourceSize,
+        preserveSource: ratio === 'source' && job.refImages.length === 1,
         count: job.count,
         seed: String(seedAt(offset)),
         refImages: job.refImages,
@@ -809,8 +826,8 @@ code{background:#eef0f6;border-radius:6px;padding:2px 7px;font-size:13px}li{marg
 </ul></main></body></html>`;
 
 // 页面干净地址：/batch → batch.html；旧的 .html 地址重定向到干净地址
-const CLEAN_PAGES = { '/batch': 'batch.html' };
-const CLEAN_REDIRECTS = { '/batch.html': '/batch', '/index.html': '/' };
+const CLEAN_PAGES = { '/batch': 'batch.html', '/video': 'video.html', '/image': 'image.html' };
+const CLEAN_REDIRECTS = { '/batch.html': '/batch', '/index.html': '/', '/video.html': '/video', '/video/': '/video', '/image.html': '/image', '/image/': '/image' };
 
 async function serveStatic(req, res, pathname, search) {
   if (!existsSync(path.join(DIST_DIR, 'index.html'))) {
@@ -868,6 +885,35 @@ const server = http.createServer(async (req, res) => {
   const pathname = url.pathname;
 
   try {
+    if (pathname.startsWith('/api/video/')) {
+      const mediaMatch = /^\/api\/video\/assets\/([a-f0-9-]{36})\/(media|download)$/.exec(pathname);
+      // Media elements cannot set custom headers. Only expose registered opaque IDs on loopback.
+      const loopback = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress);
+      if (!loopback || (!mediaMatch && !isLocalAppRequest(req)) || req.headers['sec-fetch-site'] === 'cross-site') {
+        json(res, 403, { error: '请从本机 Tatum 页面访问视频编辑器' }); return;
+      }
+      try {
+        if (mediaMatch && ['GET', 'HEAD'].includes(req.method)) {
+          await videoEditor.media(req, res, mediaMatch[1], mediaMatch[2] === 'download'); return;
+        }
+        if (pathname === '/api/video/capabilities' && req.method === 'GET') { json(res, 200, videoEditor.capabilities()); return; }
+        if (pathname === '/api/video/assets' && req.method === 'GET') { json(res, 200, { assets: await videoEditor.list() }); return; }
+        if (pathname === '/api/video/assets' && req.method === 'POST') {
+          const name = decodeURIComponent(String(req.headers['x-tatum-filename'] || '素材'));
+          json(res, 201, await videoEditor.upload(req, name)); return;
+        }
+        if (pathname === '/api/video/exports' && req.method === 'POST') {
+          json(res, 202, await videoEditor.start(JSON.parse(await readBody(req, 256 * 1024)))); return;
+        }
+        const jobMatch = /^\/api\/video\/exports\/([a-f0-9-]{36})$/.exec(pathname);
+        if (jobMatch && req.method === 'GET') { json(res, 200, videoEditor.view(jobMatch[1])); return; }
+        if (jobMatch && req.method === 'DELETE') { json(res, 200, videoEditor.cancel(jobMatch[1])); return; }
+        json(res, 404, { error: '视频接口不存在' });
+      } catch (err) {
+        if (!res.headersSent && !res.destroyed) json(res, 400, { error: err.code === 'ENOENT' ? '素材不存在或视频引擎未安装，请检查安装包' : err.message });
+      }
+      return;
+    }
     if (pathname === '/api/config' && req.method === 'GET') {
       const image = getImageProvider();
       const video = getVideoProvider();
@@ -892,6 +938,8 @@ const server = http.createServer(async (req, res) => {
         // 视频模型（文生视频 / 图生视频）
         video: {
           provider: video.id,
+          model: videoModel,
+          defaultResolution: getVideoResolution(),
           label: videoLabel,
           short: videoShort,
           configured: videoConfigured,
@@ -1321,7 +1369,13 @@ server.listen(PORT, () => {
   if (PACKAGED) openBrowser(`http://localhost:${PORT}`);
 });
 process.on('exit', () => {
+  videoEditor.shutdown();
   try {
     stopPublicWatch?.();
   } catch {}
+});
+for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => {
+  videoEditor.shutdown();
+  server.close();
+  setTimeout(() => process.exit(0), 1000).unref();
 });

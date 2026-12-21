@@ -1,0 +1,107 @@
+/* Shared shell controls used by the create, batch, video and image pages. */
+
+/* The application uses text and links as controls; never render browser link underlines. */
+:where(a, button, [role='button']),
+:where(a, button, [role='button']):visited,
+:where(a, button, [role='button']):hover,
+:where(a, button, [role='button']):focus,
+:where(a, button, [role='button']):active {
+  text-decoration: none !important;
+  text-decoration-line: none !important;
+}
+
+/* Keep visited links in their component color instead of browser purple. */
+a:not([class]):visited,
+.ve-brand:visited,
+.logo:visited {
+  color: inherit;
+}
+
+.ve-nav:visited,
+.ghost-btn:visited,
+.icon-btn:visited {
+  color: var(--muted);
+}
+
+.ve-button:visited {
+  color: var(--text);
+}
+
+.ve-button.ve-primary:visited {
+  color: #fff;
+}
+
+.ve-download:visited,
+.link:visited {
+  color: var(--accent);
+}
+
+.ve-brand {
+  color: inherit;
+  text-decoration: none;
+}
+
+.ve-brand:visited,
+.ve-brand:hover,
+.ve-brand:focus {
+  color: inherit;
+  text-decoration: none;
+}
+
+.ve-nav {
+  color: var(--muted);
+  text-decoration: none;
+  padding: 8px 12px;
+  border-radius: 9px;
+  font-size: 13px;
+}
+
+.ve-nav:visited,
+.ve-nav:hover,
+.ve-nav:focus {
+  color: var(--muted);
+  text-decoration: none;
+}
+
+.ve-nav.active {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.ghost-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 8px;
+  color: var(--muted);
+  border: 1px solid var(--line);
+  background: #fff;
+  font-size: 12px;
+  text-decoration: none;
+  transition: 0.15s ease;
+}
+
+.ghost-btn:visited,
+.ghost-btn:hover,
+.ghost-btn:focus {
+  text-decoration: none;
+}
+
+.ghost-btn:hover:not(:disabled) {
+  color: var(--text);
+  border-color: var(--line-strong);
+  background: #f7f8fc;
+}
+
+.ghost-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+  background: transparent;
+}
+
+.ghost-btn .ic {
+  width: 14px;
+  height: 14px;
+}

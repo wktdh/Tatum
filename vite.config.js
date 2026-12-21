@@ -11,8 +11,8 @@ const API_PORT = Number(process.env.TATUM_API_PORT || 5174);
 const WEB_PORT = Number(process.env.TATUM_WEB_PORT || 5173);
 
 // 开发 / 预览环境下的干净地址：/batch → /batch.html；.html 地址重定向到干净地址
-const CLEAN_PAGES = { '/batch': '/batch.html' };
-const CLEAN_REDIRECTS = { '/batch.html': '/batch', '/batch/': '/batch', '/index.html': '/' };
+const CLEAN_PAGES = { '/batch': '/batch.html', '/video': '/video.html', '/image': '/image.html' };
+const CLEAN_REDIRECTS = { '/batch.html': '/batch', '/batch/': '/batch', '/index.html': '/', '/video.html': '/video', '/video/': '/video', '/image.html': '/image', '/image/': '/image' };
 function cleanUrlsPlugin() {
   const middleware = (req, res, next) => {
     if (!req.url) return next();
@@ -61,6 +61,8 @@ export default defineConfig({
       input: {
         main: path.join(WEB_ROOT, 'index.html'),
         batch: path.join(WEB_ROOT, 'batch.html'),
+        video: path.join(WEB_ROOT, 'video.html'),
+        image: path.join(WEB_ROOT, 'image.html'),
       },
     },
   },

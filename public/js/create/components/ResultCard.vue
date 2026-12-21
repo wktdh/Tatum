@@ -2,7 +2,7 @@
 <script setup>
 import { computed } from 'vue';
 import MediaView from './MediaView.vue';
-import { openLightbox, openRefine, downloadItem, copyPrompt } from '../state.js';
+import { openLightbox, openRefine, downloadItem, copyPrompt, editVideo } from '../state.js';
 
 const props = defineProps({
   item: { type: Object, required: true },
@@ -21,6 +21,7 @@ const sizeLabel = computed(() =>
     <div class="card-media" :style="{ aspectRatio: `${item.width} / ${item.height}` }" @click="openLightbox(item, 'session')">
       <MediaView :item="item" />
       <div class="card-actions" @click.stop>
+        <button v-if="item.kind === 'video' && !item.frames?.length" type="button" title="编辑视频" @click="editVideo(item)"><svg class="ic"><use href="#i-edit" /></svg></button>
         <button v-if="item.kind !== 'video'" type="button" title="继续修改这张图" @click="openRefine(item)">
           <svg class="ic"><use href="#i-edit" /></svg>
         </button>

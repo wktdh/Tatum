@@ -12,9 +12,11 @@ Tatum 是一个在本机运行、通过浏览器操作的 AI 图片与视频创�
 | 在已有图片上继续创作 | 图生图 | 修改服装、替换背景、调整配色、转换绘画风格 |
 | 统一处理一批素材 | 批量处理文件夹 | 为一组游戏头像统一画风，为整批商品图调整背景 |
 | 修改已经生成的作品 | 继续修改这张图 | 保留角色外观，只调整某一处服饰或背景 |
+| 编辑本地图片文件 | 图片编辑 | 裁剪、旋转、调整色彩明暗、加文字标记并导出 |
 | 复用一套创作要求 | 提示词 Skill 与风格锁定 | 保存常用角色风格、配色和负向词，应用到下一组素材 |
 | 用文字制作短视频 | 文生视频 | 描述场景、动作和运镜，生成视频片段 |
 | 让静态图片动起来 | 图生视频 | 上传角色图或场景图作为首帧，添加动作和镜头描述 |
+| 修改已有视频 | 视频编辑 | 裁剪、拼接、变速、画幅调整、配乐、添加文字并导出 MP4 |
 
 ### 示例一 · 批量制作同一画风的角色头像
 
@@ -36,6 +38,24 @@ Tatum 是一个在本机运行、通过浏览器操作的 AI 图片与视频创�
 
 在文生图页描述主体、场景、光线和画风，生成候选画面后继续修改。需要视频时，可以在文生视频页直接描述动作与镜头，也可以把图片上传到图生视频页作为首帧，例如“镜头缓慢推进，微风吹动人物头发，背景光线柔和变化”。
 
+### 示例四 · 剪辑生成的视频或本地视频
+
+打开顶栏“视频编辑”，导入本地视频；也可以在生成结果或历史记录的视频预览中点击“编辑视频”。
+
+1. 在片段时间线中选择视频，设置开始/结束时间、播放速度，使用箭头调整拼接顺序，也可复制或移除片段。
+2. 在“画面”中选择横屏、竖屏或方形，完整显示或居中裁切，并调整每段的旋转和水平镜像。
+3. 在“声音”中调整每段原声音量、静音或添加背景音乐。配乐时长不足会循环。
+4. 在“文字”中添加标题或字幕，设置颜色、字号、位置及成片中的出现时间。
+5. 点击“生成完整预览”检查拼接、配乐和文字的实际效果，再按需要选择 480p / 720p / 1080p 短边分辨率与画质，导出 MP4（H.264 + AAC，30 fps）。
+
+片段预览用于选取时间范围；旋转与画幅为示意，完整效果以生成的预览或成片为准。编辑在本机通过 FFmpeg 完成，不需要模型配置，不产生模型调用费用。导入文件单个上限 2 GB，项目最多 30 个片段，成片最长 4 小时；浏览器无法预览的编码仍可尝试导出为兼容的 MP4。
+
+素材及每次导出的新文件保存在 `data/video/`，macOS 位于 `~/Library/Application Support/Tatum/data/video/`。编辑草稿保存在当前浏览器，刷新后可恢复；运行中的导出任务在服务重启后会停止。新建项目只清空当前片段和文字，素材库与已导出文件保留。可以在“最近导出”中下载或继续编辑。
+
+### 示例五 · 快速修改本地图片
+
+打开“图片编辑”，导入 PNG、JPEG 或 WebP 图片。可自由或按常见比例裁剪，旋转和翻转，改变图片尺寸或扩展画布；通过亮度、对比度、饱和度、色温、色调、曝光、高光、阴影和锐化调整画面，并添加文字、箭头、矩形和圆形。修复笔刷与取样填补可按住 Alt 在干净区域取样，再涂抹瑕疵或框选要填补的区域。支持撤销/重做以及 PNG、JPEG、WebP 导出，可调节 JPEG/WebP 质量。所有处理在浏览器本机完成，不需要模型或 API Key，原文件不变。单张最多 2400 万像素。
+
 ## 模型与数据如何使用
 
 图片功能使用兼容 OpenAI Images API 的接口，视频功能使用兼容火山方舟视频 API 的接口。可填写提供相同接口格式的服务商地址与自己的模型 ID。首次使用不预选模型。使用者需要提供对应 API Key，生成费用由模型服务商收取，批量处理按图片逐张调用。实际生成效果和视频规格取决于所配置的模型与接口。
@@ -46,7 +66,7 @@ Tatum 是一个在本机运行、通过浏览器操作的 AI 图片与视频创�
 
 前往 [Releases](https://github.com/wktdh/Tatum/releases/latest) 下载 `Tatum-portable-win-x64.zip`，完整解压后双击其中的 `Tatum.exe`。适用于 Windows x64，无需安装 Node.js。
 
-程序启动后会打开浏览器，通过本机地址 `http://localhost:5173` 操作。使用期间保持程序窗口开启，也可以为 EXE 创建桌面快捷方式。EXE 需要与同级 `dist/`、`node_modules/` 和 `skills/` 配套使用。
+程序启动后会打开浏览器，通过本机地址 `http://localhost:5173` 操作。使用期间保持程序窗口开启，也可以为 EXE 创建桌面快捷方式。EXE 需要与同级 `dist/`、`node_modules/`、`skills/`、`bin/` 和 `licenses/` 配套使用。
 
 首次使用时在右上角设置中填写自己的 API Key、兼容接口地址与模型 ID，生成时需要联网调用模型服务。程序不预设模型，用户可只配置需要的图片或视频接口。发布包的配置和任务记录从空白开始，作品历史保存在使用者自己的浏览器中。配置保存在程序同级 `data/`，更新时请保留该目录和自行创建的 `skills/custom-*/`。
 
@@ -58,7 +78,7 @@ macOS 版启动后会自动打开浏览器，Tatum 窗口用于查看运行状�
 
 ## 功能与实现说明
 
-- 本地网页应用：后端为零第三方依赖的 Node 服务，前端为 **Vue 3 + Vite**（创作页与批量处理页均为 Vue 单文件组件）
+- 本地网页应用：后端为 Node 服务，图片处理使用 sharp，视频处理使用 FFmpeg / FFprobe；前端为 **Vue 3 + Vite**
 - 技术栈、目录职责、模块契约与开发约定见 **[ARCHITECTURE.md](./ARCHITECTURE.md)**（改代码前先读）
 - 图标使用 **Phosphor Icons**（MIT 许可）regular 字重官方 SVG，内联 sprite 离线可用；需要新增图标时在 `scripts/sync-icons.mjs` 的映射表里加一项并运行 `npm run icons`
 - **自定义模型接口**：图片接入兼容 OpenAI Images API 的服务商，视频接入兼容火山方舟视频 API 的服务商；自行填写接口地址、API Key 和模型 ID，应用不预选模型
@@ -78,7 +98,7 @@ macOS 版启动后会自动打开浏览器，Tatum 窗口用于查看运行状�
 
 ```bash
 cd tatum
-npm install              # 首次：安装前端依赖（vue / vite / @vitejs/plugin-vue）
+npm install              # 首次：安装依赖并下载 FFmpeg 视频引擎
 npm run dev              # 开发模式：打开 http://localhost:5173（Vite HMR，/api 代理到 5174 的 Node 服务）
 
 # 生产模式（不使用热更新）：
@@ -90,7 +110,11 @@ npm start                # 启动 node server.mjs，打开 http://localhost:5173
 - 开发模式由 `scripts/dev.mjs` 同时拉起 Vite 与 `node --watch server.mjs`：改 `public/` 下的 Vue / CSS / JS 由 Vite 热更新；改 `server.mjs`、`lib/`、`providers/` 自动重启后端。
 - 生产模式下服务端只托管 `dist/` 构建产物；若还没有构建，访问页面会看到「前端尚未构建」的提示并给出命令。改动前端源码后需重新 `npm run build`。
 
-需要 Node.js 18+。后端运行时除 `sharp`（生成后把图片收敛到精确像素尺寸）外只用 Node 内置模块，前端依赖仅 `vue` 与构建期的 `vite`、`@vitejs/plugin-vue`。
+需要 Node.js 18+。后端使用 `sharp` 处理图片，`ffmpeg-static` 与 `@ffprobe-installer/ffprobe` 提供各平台视频引擎。首次安装需要下载引擎二进制；若 npm 提示需要允许安装脚本，应允许 `ffmpeg-static` 的安装脚本并确认引擎下载成功。前端依赖 `vue` 与构建期的 `vite`、`@vitejs/plugin-vue`。
+
+运行 `npm run test:video` 可以验证真实视频裁剪、拼接、变速、文字、配乐、导出、取消及媒体 Range 接口。测试素材和结果位于临时目录，测试结束自动清理。
+
+视频引擎采用 GPL 构建，以独立进程调用；分发包包含 `licenses/ffmpeg/` 中的许可证、上游及源码/构建信息。FFmpeg 来自 [ffmpeg-static b6.1.1](https://github.com/eugeneware/ffmpeg-static/releases/tag/b6.1.1)，FFprobe 的平台构建来源见随包元数据。修改或重新分发二进制时需遵守其对应许可证。
 
 ### 打包成 Windows 便携版 exe
 
@@ -101,7 +125,7 @@ npm run build:exe
 产物在 `release/Tatum/`（同时生成 `release/Tatum-portable-win-x64.zip` 方便分发）：
 
 - `Tatum.exe`：Node 22 SEA 单可执行文件（内置打包后的后端），双击后启动本地服务并自动打开默认浏览器；
-- 同级必须保留 `dist/`、`skills/`、`node_modules/`（仅 `sharp` 及其运行依赖，含 libvips 原生 DLL）与可写的 `data/`；`使用说明.txt` 随包附带。
+- 同级必须保留 `dist/`、`skills/`、`node_modules/`（sharp 及其运行依赖）、`bin/`（FFmpeg / FFprobe）、`licenses/` 与可写的 `data/`；`使用说明.txt` 随包附带。
 
 实现见 `scripts/build-exe.mjs`：`vite build` → esbuild 把后端打成单文件 CJS → Node `--experimental-sea-config` + `postject` 注入 `Tatum.exe` → 复制运行目录。`lib/resize.mjs` 在打包模式下用 `createRequire` 从 exe 所在目录加载 `sharp`；`server.mjs` 用 `__TATUM_PACKAGED__`（esbuild define）判断打包环境，`ROOT` 取 exe 所在目录，可用 `TATUM_ROOT` 覆盖；设置 `TATUM_NO_OPEN=1` 可禁用自动打开浏览器。打包后的 exe 为无签名程序，首次运行可能出现 SmartScreen 提示；运行时保持控制台窗口开启，关闭即停止服务。
 

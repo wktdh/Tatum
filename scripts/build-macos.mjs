@@ -222,19 +222,28 @@ try {
   for (let attempt = 0; attempt < 80; attempt++) {
     if (smokeProcess.exitCode !== null) fail('SEA 服务启动失败');
     try {
-      const response = await fetch(`http://127.0.0.1:${smokePort}/api/config`);
-      if (response.ok) {
-        const config = await response.json();
-        if (config.image.configured || config.video.configured) fail('macOS 发布包不应预设模型');
-        ready = true;
-        break;
-      }
+      const response = await fetch(`http://127.0.0.1:${smokePort}/api/auth/me`);
+      if (response.ok) { ready = true; break; }
     } catch {}
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
   if (!ready) fail('SEA 服务未能在测试时间内启动');
+  // v1.3.0 起本机接口需要登录：用首次启动生成的初始化码创建管理员并携带会话 Cookie 自检
+  const setupCode = readFileSync(path.join(smokeRoot, 'data', 'auth-setup-code.txt'), 'utf8').trim();
+  const setup = await fetch(`http://127.0.0.1:${smokePort}/api/auth/setup`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'X-Tatum-Local': '1' },
+    body: JSON.stringify({ username: 'smokeadmin', password: 'smoke-test-password', setupCode }),
+  });
+  if (setup.status !== 201) fail(`macOS 发布包的管理员初始化失败（HTTP ${setup.status}）`);
+  const cookie = setup.headers.getSetCookie().map((value) => value.split(';')[0]).join('; ');
+  const authHeaders = { Cookie: cookie, 'X-Tatum-Local': '1' };
+  const configResponse = await fetch(`http://127.0.0.1:${smokePort}/api/config`, { headers: authHeaders });
+  if (!configResponse.ok) fail(`macOS 发布包的配置接口测试失败（HTTP ${configResponse.status}）`);
+  const config = await configResponse.json();
+  if (config.image.configured || config.video.configured) fail('macOS 发布包不应预设模型');
   const thumbnail = await fetch(`http://127.0.0.1:${smokePort}/api/batch/image?rel=sample.png`, {
-    headers: { 'X-Tatum-Local': '1' },
+    headers: authHeaders,
   });
   if (thumbnail.status !== 200 || thumbnail.headers.get('content-type') !== 'image/webp') {
     fail('macOS 发布包的 sharp 图片缩略图测试失败');

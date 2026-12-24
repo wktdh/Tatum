@@ -196,11 +196,13 @@ if (process.platform === 'win32') {
   const systemTar = 'C:\\Windows\\System32\\tar.exe';
   const tarBin = existsSync(systemTar) ? systemTar : 'tar';
   if (existsSync(zipPath)) unlinkSync(zipPath);
-  const zip = spawnSync(tarBin, ['-a', '-c', '-f', zipPath, '-C', path.join(ROOT, 'release'), 'Tatum'], {
+  // 本地 data/（设置里的 API Key、账号、任务与素材库）只保留给本机运行目录，
+  // 不进入公开分发的压缩包，确保便携版首次启动为空白配置。
+  const zip = spawnSync(tarBin, ['-a', '-c', '-f', zipPath, '--exclude', 'Tatum/data/*', '-C', path.join(ROOT, 'release'), 'Tatum'], {
     cwd: ROOT,
     encoding: 'utf8',
   });
-  if (zip.status === 0) console.log(`\n[build:exe] 压缩包：${zipPath}`);
+  if (zip.status === 0) console.log(`\n[build:exe] 压缩包（不含 data/ 本地数据）：${zipPath}`);
   else console.warn(`\n[build:exe] 跳过 zip 压缩（${zip.error?.message || zip.stderr?.trim() || 'tar 不可用'}）`);
 }
 

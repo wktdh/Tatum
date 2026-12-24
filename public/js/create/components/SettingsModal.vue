@@ -12,6 +12,7 @@ import {
   resetSaveFolder,
 } from '../state.js';
 import * as saver from '../../saver.js';
+import ApiTokenPane from './ApiTokenPane.vue';
 
 const PANES = [
   {
@@ -56,7 +57,7 @@ function pickDir() {
       <header class="modal-head">
         <div>
           <h3>设置</h3>
-          <p>模型服务与作品保存位置</p>
+          <p>模型服务、保存位置与对外 API</p>
         </div>
         <button class="icon-btn" aria-label="关闭" @click="closeSettings">
           <svg class="ic"><use href="#i-close" /></svg>
@@ -94,6 +95,16 @@ function pickDir() {
                 @click="selectTab(pane.mode)"
               >
                 {{ pane.label }}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                :aria-selected="state.settings.tab === 'api'"
+                aria-controls="apitoken-pane"
+                :class="{ active: state.settings.tab === 'api' }"
+                @click="selectTab('api')"
+              >
+                对外 API
               </button>
             </div>
 
@@ -190,11 +201,15 @@ function pickDir() {
             </div>
           </section>
 
-          <p class="settings-note">
+          <section v-if="state.settings.tab === 'api'" id="apitoken-pane" class="settings-section" role="tabpanel">
+            <ApiTokenPane />
+          </section>
+
+          <p v-if="state.settings.tab !== 'api'" class="settings-note">
             图片接口兼容 OpenAI 图像 API；视频接口兼容火山方舟视频 API。可填写支持对应接口格式的服务商提供的地址、API Key 和模型 ID；应用不会预填模型。
           </p>
 
-          <div class="settings-panel save-loc-panel">
+          <div v-if="state.settings.tab !== 'api'" class="settings-panel save-loc-panel">
             <div class="field">
               <div class="field-head">
                 <span class="field-label">作品保存位置</span>
@@ -236,15 +251,20 @@ function pickDir() {
 
       <footer class="modal-foot">
         <div class="modal-actions">
-          <button type="button" class="ghost-btn" @click="closeSettings">取消</button>
-          <button
-            type="button"
-            class="primary"
-            :disabled="state.settings.loading || Boolean(state.settings.error) || state.settings.saving"
-            @click="applySettings"
-          >
-            {{ state.settings.saving ? '保存中…' : '保存并应用' }}
-          </button>
+          <template v-if="state.settings.tab === 'api'">
+            <button type="button" class="primary" @click="closeSettings">关闭</button>
+          </template>
+          <template v-else>
+            <button type="button" class="ghost-btn" @click="closeSettings">取消</button>
+            <button
+              type="button"
+              class="primary"
+              :disabled="state.settings.loading || Boolean(state.settings.error) || state.settings.saving"
+              @click="applySettings"
+            >
+              {{ state.settings.saving ? '保存中…' : '保存并应用' }}
+            </button>
+          </template>
         </div>
       </footer>
     </div>

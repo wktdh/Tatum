@@ -2,7 +2,17 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue';
 import BatchImage from './BatchImage.vue';
+import LibraryPicker from '../shared/LibraryPicker.vue';
+import TemplateFields from '../templates/TemplateFields.vue';
+import { previewTemplate, templateAssetUrl } from '../templates/api.js';
+import {
+  defaultTemplateValues,
+  normalizeTemplateValues,
+  templateNeedsPrompt,
+  validateTemplateFields,
+} from '../templates/fields.js';
 import logoUrl from '../../tatum-logo.png';
+import AuthUserButton from '../auth/AuthUserButton.vue';
 
 const LOCAL_HEADERS = { 'X-Tatum-Local': '1' };
 
@@ -18,6 +28,8 @@ let pickSeq = 0;
 const promptRef = ref(null);
 const preview = ref(null);
 const previewDialog = ref(null);
+const libraryOpen = ref(false);
+const libraryInitial = ref([]);
 let previousOverflow = '';
 
 let formFilled = false;
@@ -25,6 +37,9 @@ let pollTimer = null;
 let pollBusy = false;
 let optionTimer = null;
 let toastTimer = null;
+let templatePreviewTimer = null;
+let templatePreviewSeq = 0;
+let strengthTouched = false;
 
 const toastText = ref('');
 const toastType = ref('');
@@ -38,7 +53,12 @@ const form = reactive({
   skillStyle: '',
   strength: 0.65,
   concurrency: 6,
+  // 作图模板：选中后整批共用 TemplateFields 填写的字段与模板提示词（与提示词 Skill 互斥）
+  templateId: '',
+  templateValues: {},
 });
+
+const templatePreview = reactive({ open: false, loading: false, error: '', prompt: '', negativePrompt: '' });
 
 async function api(path, { method = 'GET', body = null, signal, timeout = 15000 } = {}) {
   const opts = { method, headers: { ...LOCAL_HEADERS }, signal: signal || AbortSignal.timeout(timeout) };
@@ -124,6 +144,12 @@ function onPreviewClose() {
 
 const dirIn = computed(() => status.value?.dirIn || '');
 const outDir = computed(() => status.value?.outDir || '');
+const inSource = computed(() => status.value?.inSource || 'folder');
+const outMode = computed(() => status.value?.outMode || 'folder');
+const libCount = computed(() => Number(status.value?.libCount) || 0);
+const outPlaceholder = computed(() =>
+  inSource.value === 'library' ? '请选择输出文件夹' : '默认：输入文件夹 / tatum-batch-out'
+);
 const inputValue = computed(() => inputDraft.value ?? dirIn.value);
 const inputDirty = computed(() => inputValue.value.trim() !== dirIn.value);
 const inputPending = computed(() => inputDirty.value || savingInput.value);
@@ -139,6 +165,151 @@ const skillOptions = computed(() => {
 });
 
 const activeSkill = computed(() => skillOptions.value.find((s) => s.id === form.skill) || null);
+
+/* ============================================================
+   作图模板：选择、字段填写、最终提示词预览与默认参数带入
+   ============================================================ */
+
+const imageTemplates = computed(() => {
+  const list = Array.isArray(config.value?.templates) ? config.value.templates : [];
+  return list.filter((t) => (t.kind || 'image') === 'image');
+});
+const templateGroups = computed(() => ({
+  builtin: imageTemplates.value.filter((t) => t.builtin),
+  mine: imageTemplates.value.filter((t) => !t.builtin),
+}));
+const templateCount = computed(() => templateGroups.value.builtin.length + templateGroups.value.mine.length);
+const activeTemplate = computed(() => {
+  if (!form.templateId) return null;
+  return imageTemplates.value.find((t) => t.id === form.templateId) || null;
+});
+const templateCover = computed(() => {
+  const t = activeTemplate.value;
+  return t && t.cover ? templateAssetUrl(t.id, t.cover, t.updatedAt) : '';
+});
+const templateStyleLabel = computed(() => {
+  const t = activeTemplate.value;
+  if (!t || !t.style || t.style === 'none') return '';
+  return styleOptions.value.find((s) => s.id === t.style)?.label || t.style;
+});
+const templateHasSlot = computed(() => /\{\{\s*prompt\s*\}\}/i.test(String(activeTemplate.value?.prompt || '')));
+const templateNeedsExtra = computed(() => {
+  const t = activeTemplate.value;
+  return Boolean(t) && templateNeedsPrompt(t);
+});
+const promptTag = computed(() => {
+  if (activeTemplate.value) {
+    if (templateHasSlot.value) return '必填 · 填入模板';
+    if (templateNeedsExtra.value) return '必填';
+    return '可选 · 追加末尾';
+  }
+  return '必填 · 所有图片共用';
+});
+const promptPlaceholderText = computed(() => {
+  const t = activeTemplate.value;
+  if (!t) return '描述要对每张图片做的处理，例如：把背景替换成纯白摄影棚背景，保持主体不变';
+  if (templateHasSlot.value) return '补充描述会填入模板的 {{prompt}} 占位，例如：背景换成纯白摄影棚，保持主体不变';
+  if (templateNeedsExtra.value) return '模板正文为空，请填写要套用到整批图片的描述';
+  return '可选：填写后追加到模板提示词末尾，留空则只用模板正文';
+});
+const previewNegative = computed(() => form.negativePrompt.trim() || templatePreview.negativePrompt || '');
+const templateDefaultNegative = computed(() => activeTemplate.value?.negativePrompt || '');
+
+function clearTemplatePreview() {
+  templatePreviewSeq++;
+  clearTimeout(templatePreviewTimer);
+  templatePreviewTimer = null;
+  templatePreview.loading = false;
+  templatePreview.error = '';
+  templatePreview.prompt = '';
+  templatePreview.negativePrompt = '';
+}
+
+async function refreshTemplatePreview() {
+  const tpl = activeTemplate.value;
+  if (!tpl) return;
+  clearTimeout(templatePreviewTimer);
+  templatePreviewTimer = null;
+  const seq = ++templatePreviewSeq;
+  templatePreview.loading = true;
+  templatePreview.error = '';
+  try {
+    const res = await previewTemplate({
+      templateId: tpl.id,
+      templateValues: { ...form.templateValues },
+      style: form.style,
+      prompt: form.prompt.trim(),
+    });
+    if (seq !== templatePreviewSeq || form.templateId !== tpl.id) return;
+    templatePreview.prompt = res.prompt || '';
+    templatePreview.negativePrompt = res.negativePrompt || '';
+  } catch (err) {
+    if (seq !== templatePreviewSeq) return;
+    templatePreview.error = err?.message || '模板提示词预览失败';
+    templatePreview.prompt = '';
+    templatePreview.negativePrompt = '';
+  } finally {
+    if (seq === templatePreviewSeq) templatePreview.loading = false;
+  }
+}
+
+function scheduleTemplatePreview() {
+  if (!templatePreview.open || !activeTemplate.value) return;
+  clearTimeout(templatePreviewTimer);
+  templatePreviewTimer = setTimeout(() => {
+    templatePreviewTimer = null;
+    refreshTemplatePreview();
+  }, 350);
+}
+
+function toggleTemplatePreview() {
+  templatePreview.open = !templatePreview.open;
+  if (templatePreview.open) refreshTemplatePreview();
+  else clearTemplatePreview();
+}
+
+/** 选中模板：初始化字段默认值，带入未手动改过的改写幅度；显式风格回到「无」由模板自带风格生效 */
+function onTemplateChange(value) {
+  clearTemplatePreview();
+  const tpl = imageTemplates.value.find((t) => t.id === value) || null;
+  form.templateId = tpl ? tpl.id : '';
+  form.templateValues = tpl ? defaultTemplateValues(tpl.fields || []) : {};
+  if (tpl) {
+    form.style = 'none';
+    const defaultStrength = Number(tpl.defaults?.strength);
+    if (!strengthTouched && Number.isFinite(defaultStrength)) {
+      form.strength = Math.max(0.2, Math.min(0.95, defaultStrength));
+    }
+    if (templatePreview.open) refreshTemplatePreview();
+    toast(`已选择模板「${tpl.name}」，所有图片共用模板提示词`, 'ok');
+  }
+  formFilled = true;
+  onFormEdit();
+}
+
+function onTemplateValues(values) {
+  const tpl = activeTemplate.value;
+  if (!tpl) return;
+  form.templateValues = normalizeTemplateValues(tpl.fields || [], values);
+  formFilled = true;
+  if (templatePreview.open) scheduleTemplatePreview();
+  onFormEdit();
+}
+
+function onStrengthInput() {
+  strengthTouched = true;
+  onFormEdit();
+}
+
+function onStyleChange() {
+  if (templatePreview.open && activeTemplate.value) scheduleTemplatePreview();
+  onFormEdit();
+}
+
+function onPromptInput() {
+  if (templatePreview.open && activeTemplate.value) scheduleTemplatePreview();
+  onFormEdit();
+}
 
 /** 选中 Skill：自定义 Skill 自动带入保存的风格/负向词/描述（已有描述时保留） */
 function onSkillChange(value) {
@@ -180,6 +351,14 @@ function fillFormFromStatus(st) {
   form.skill = st.skill && skillOptions.value.some((o) => o.id === st.skill) ? st.skill : '';
   form.skillStyle = st.skillStyle || '';
   form.concurrency = Number(st.concurrency || 6);
+  if (st.templateId) {
+    const tpl = imageTemplates.value.find((t) => t.id === st.templateId);
+    if (tpl) {
+      form.templateId = tpl.id;
+      form.templateValues = normalizeTemplateValues(tpl.fields || [], st.templateValues || {});
+      if (templatePreview.open) refreshTemplatePreview();
+    }
+  }
 }
 
 function collectOptions() {
@@ -191,6 +370,8 @@ function collectOptions() {
     skillStyle: form.skillStyle || '',
     strength: Number(form.strength),
     concurrency: Number(form.concurrency) || 6,
+    templateId: form.templateId || '',
+    templateValues: { ...form.templateValues },
   };
 }
 
@@ -291,15 +472,69 @@ async function runAction(path, body = {}, okMsg = '') {
   }
 }
 
+async function changeSource(source) {
+  if (pickDisabled.value || inSource.value === source) return;
+  inputDraft.value = null;
+  inputError.value = '';
+  const st = await runAction('/api/batch/source', { inSource: source });
+  if (st) schedulePoll();
+}
+
+async function changeOutMode(mode) {
+  if (pickDisabled.value || outMode.value === mode) return;
+  const st = await runAction('/api/batch/out-mode', { outMode: mode });
+  if (st) schedulePoll();
+}
+
+async function openLibraryPicker() {
+  if (pickDisabled.value) return;
+  try {
+    const data = await api('/api/batch/library-input');
+    libraryInitial.value = Array.isArray(data.ids) ? data.ids : [];
+  } catch {
+    libraryInitial.value = [];
+  }
+  libraryOpen.value = true;
+}
+
+async function onLibraryPick(items) {
+  libraryOpen.value = false;
+  const ids = (Array.isArray(items) ? items : []).map((it) => it && it.id).filter(Boolean);
+  if (!ids.length || pickDisabled.value) return;
+  const st = await runAction('/api/batch/library-input', { ids }, `已选择 ${ids.length} 张素材`);
+  if (st) schedulePoll();
+}
+
 async function start(limit) {
   clearTimeout(optionTimer);
   const opts = collectOptions();
-  if (!opts.prompt.trim()) {
+  const tpl = activeTemplate.value;
+  if (tpl) {
+    const fieldError = validateTemplateFields(tpl.fields || [], form.templateValues);
+    if (fieldError) {
+      toast(fieldError, 'error');
+      return;
+    }
+    if (templateNeedsExtra.value && !form.prompt.trim()) {
+      toast('请填写补充描述', 'error');
+      promptRef.value?.focus();
+      return;
+    }
+  } else if (!opts.prompt.trim()) {
     toast('请先填写提示词', 'error');
     promptRef.value?.focus();
     return;
   }
-  if (!status.value?.dirIn) {
+  if (inSource.value === 'library') {
+    if (!libCount.value) {
+      toast('请先从素材库选择要处理的图片', 'error');
+      return;
+    }
+    if (outMode.value === 'folder' && !outDir.value) {
+      toast('请先选择输出文件夹', 'error');
+      return;
+    }
+  } else if (!status.value?.dirIn) {
     toast('请先选择输入文件夹', 'error');
     return;
   }
@@ -321,6 +556,7 @@ onBeforeUnmount(() => {
   clearTimeout(pollTimer);
   clearTimeout(optionTimer);
   clearTimeout(toastTimer);
+  clearTimeout(templatePreviewTimer);
 });
 </script>
 
@@ -330,10 +566,12 @@ onBeforeUnmount(() => {
       <a class="logo" href="./" title="返回创作页"><img :src="logoUrl" alt="Tatum" /></a>
       <div class="brand-text">
         <h1>Tatum · 批量处理</h1>
-        <p>对一个文件夹里的图片按同一套提示词逐张生成</p>
+        <p>对一批图片按同一套提示词逐张生成，素材可来自本地文件夹或素材库</p>
       </div>
     </div>
     <div class="topbar-right">
+      <a class="ghost-btn" href="/templates" title="作图模板：把提示词与字段保存为可复用模板">作图模板</a>
+      <AuthUserButton />
       <span class="provider-badge" :class="{ 'is-error': modelError }" title="当前图片模型">
         <span class="dot"></span><span>{{ modelName }}</span>
       </span>
@@ -348,11 +586,37 @@ onBeforeUnmount(() => {
       <section class="batch-card">
         <div class="batch-card-head">
           <h2>处理范围</h2>
-          <span class="field-note">支持 png / jpg / jpeg / webp，含子文件夹</span>
+          <span class="field-note">{{ inSource === 'library' ? '仅处理素材库中的图片，按原图尺寸输出' : '支持 png / jpg / jpeg / webp，含子文件夹' }}</span>
+        </div>
+
+        <div class="batch-source-row">
+          <span class="field-label">输入来源</span>
+          <div class="batch-seg" role="tablist" aria-label="输入来源">
+            <button
+              type="button"
+              role="tab"
+              :aria-selected="inSource === 'folder'"
+              :class="{ active: inSource === 'folder' }"
+              :disabled="pickDisabled"
+              @click="changeSource('folder')"
+            >
+              本地文件夹
+            </button>
+            <button
+              type="button"
+              role="tab"
+              :aria-selected="inSource === 'library'"
+              :class="{ active: inSource === 'library' }"
+              :disabled="pickDisabled"
+              @click="changeSource('library')"
+            >
+              素材库
+            </button>
+          </div>
         </div>
 
         <div class="batch-folders">
-          <div class="batch-folder-row batch-input-folder">
+          <div v-if="inSource === 'folder'" class="batch-folder-row batch-input-folder">
             <div class="batch-input-head">
               <label for="batch-input-dir" class="field-label">输入文件夹</label>
               <button type="button" class="ghost-btn" :disabled="pickDisabled" @click="pickFolder('in')">
@@ -381,16 +645,63 @@ onBeforeUnmount(() => {
               inputError || (inputDirty ? (total ? '应用新目录会清空当前队列进度' : '点击「应用」确认输入路径') : '')
             }}</span>
           </div>
-          <div class="batch-folder-row">
+          <div v-else class="batch-folder-row">
             <div class="batch-folder-info">
-              <span class="field-label">输出文件夹</span>
-              <span class="batch-folder-path" :class="{ 'is-empty': !outDir }" :title="outDir">{{
-                outDir || '默认：输入文件夹 / tatum-batch-out'
+              <span class="field-label">输入素材</span>
+              <span class="batch-folder-path" :class="{ 'is-empty': !libCount }">{{
+                libCount ? `已从素材库选择 ${libCount} 张图片` : '尚未选择素材，从素材库中挑选要处理的图片'
               }}</span>
             </div>
-            <button type="button" class="ghost-btn" :disabled="pickDisabled" @click="pickFolder('out')">
-              <svg class="ic"><use href="#i-folder" /></svg><span>选择输出</span>
+            <button type="button" class="ghost-btn" :disabled="pickDisabled" @click="openLibraryPicker">
+              <svg class="ic"><use href="#i-image" /></svg><span>{{ libCount ? '重新选择' : '从素材库选择' }}</span>
             </button>
+          </div>
+
+          <div class="batch-out-row">
+            <div class="batch-out-head">
+              <span class="field-label">输出位置</span>
+              <div class="batch-seg" role="tablist" aria-label="输出位置">
+                <button
+                  type="button"
+                  role="tab"
+                  :aria-selected="outMode === 'folder'"
+                  :class="{ active: outMode === 'folder' }"
+                  :disabled="pickDisabled"
+                  @click="changeOutMode('folder')"
+                >
+                  本地文件夹
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  :aria-selected="outMode === 'library'"
+                  :class="{ active: outMode === 'library' }"
+                  :disabled="pickDisabled"
+                  @click="changeOutMode('library')"
+                >
+                  素材库
+                </button>
+              </div>
+            </div>
+            <div v-if="outMode === 'folder'" class="batch-folder-row">
+              <div class="batch-folder-info">
+                <span class="field-label">输出文件夹</span>
+                <span class="batch-folder-path" :class="{ 'is-empty': !outDir }" :title="outDir">{{
+                  outDir || outPlaceholder
+                }}</span>
+              </div>
+              <button type="button" class="ghost-btn" :disabled="pickDisabled" @click="pickFolder('out')">
+                <svg class="ic"><use href="#i-folder" /></svg><span>选择输出</span>
+              </button>
+            </div>
+            <div v-else class="batch-folder-row">
+              <div class="batch-folder-info">
+                <span class="batch-folder-path">处理结果会自动存入素材库的「图片」分类</span>
+              </div>
+              <a class="ghost-btn" href="/library" target="_blank" rel="noopener">
+                <svg class="ic"><use href="#i-image" /></svg><span>打开素材库 ↗</span>
+              </a>
+            </div>
           </div>
         </div>
 
@@ -399,9 +710,89 @@ onBeforeUnmount(() => {
           <span class="field-note">每张独立处理，按原图尺寸输出</span>
         </div>
 
+        <div class="field tpl-pick">
+          <div class="field-head">
+            <span class="field-label">
+              作图模板<span v-if="templateCount" class="tag">{{ templateCount }} 个</span>
+            </span>
+            <a class="field-action" href="/templates" title="新建、编辑、导入导出作图模板">管理模板</a>
+          </div>
+          <div class="select-wrap">
+            <select
+              name="templateId"
+              aria-label="作图模板"
+              :value="form.templateId"
+              :disabled="running"
+              @change="onTemplateChange($event.target.value)"
+            >
+              <option value="">不使用模板 / 纯提示词</option>
+              <optgroup v-if="templateGroups.builtin.length" label="内置模板">
+                <option v-for="t in templateGroups.builtin" :key="t.id" :value="t.id">
+                  {{ t.name }} · v{{ t.version }}
+                </option>
+              </optgroup>
+              <optgroup v-if="templateGroups.mine.length" label="我的模板">
+                <option v-for="t in templateGroups.mine" :key="t.id" :value="t.id">
+                  {{ t.name }} · v{{ t.version }}
+                </option>
+              </optgroup>
+            </select>
+            <svg class="ic"><use href="#i-chevron" /></svg>
+          </div>
+          <span v-if="!templateCount" class="field-tip">
+            还没有可用模板：可到「管理模板」把提示词、字段与默认参数存成模板再套用到整批图片；不用模板时按下方共享提示词逐张处理。
+          </span>
+          <template v-else-if="activeTemplate">
+            <div class="tpl-brief">
+              <img v-if="templateCover" class="tpl-cover" :src="templateCover" :alt="`${activeTemplate.name} 封面`" />
+              <div class="tpl-brief-text">
+                <strong class="tpl-name">{{ activeTemplate.name }} <span class="tpl-version">v{{ activeTemplate.version }}</span></strong>
+                <p v-if="activeTemplate.summary" class="tpl-summary">{{ activeTemplate.summary }}</p>
+                <div class="tpl-tags">
+                  <span v-if="activeTemplate.category">{{ activeTemplate.category }}</span>
+                  <span v-if="templateStyleLabel">模板风格：{{ templateStyleLabel }}</span>
+                  <span>{{ activeTemplate.fields?.length ? `${activeTemplate.fields.length} 个字段` : '无字段模板' }}</span>
+                </div>
+              </div>
+            </div>
+            <fieldset v-if="activeTemplate.fields?.length" class="tpl-fields-set" :disabled="running">
+              <TemplateFields
+                :fields="activeTemplate.fields"
+                :values="form.templateValues"
+                @update:values="onTemplateValues"
+              />
+            </fieldset>
+            <div class="tpl-preview">
+              <button
+                type="button"
+                class="tpl-preview-toggle"
+                :aria-expanded="templatePreview.open"
+                @click="toggleTemplatePreview"
+              >
+                <svg class="ic" :class="{ 'is-open': templatePreview.open }"><use href="#i-chevron" /></svg>
+                <span>{{ templatePreview.open ? '收起最终提示词预览' : '预览最终提示词' }}</span>
+              </button>
+              <div v-if="templatePreview.open" class="tpl-preview-body">
+                <div v-if="templatePreview.loading" class="field-note">正在组装模板提示词…</div>
+                <div v-else-if="templatePreview.error" class="tpl-preview-error">{{ templatePreview.error }}</div>
+                <template v-else>
+                  <pre class="tpl-preview-text">{{ templatePreview.prompt || '（模板正文当前为空）' }}</pre>
+                  <div v-if="previewNegative" class="tpl-preview-negative">
+                    <b>负向词</b>
+                    <span>{{ previewNegative }}</span>
+                  </div>
+                  <p class="field-tip">整批每张图片共用这段组装结果与模板默认参数；输出仍保持原图尺寸。</p>
+                </template>
+              </div>
+            </div>
+          </template>
+        </div>
+
         <div class="field">
           <div class="field-head">
-            <span class="field-label">提示词</span>
+            <span class="field-label">
+              {{ activeTemplate ? '补充描述' : '提示词' }}<span class="tag">{{ promptTag }}</span>
+            </span>
             <span class="field-note">所有图片共用</span>
           </div>
           <textarea
@@ -409,9 +800,13 @@ onBeforeUnmount(() => {
             v-model="form.prompt"
             rows="4"
             :disabled="running"
-            placeholder="描述要对每张图片做的处理，例如：把背景替换成纯白摄影棚背景，保持主体不变"
-            @input="onFormEdit"
+            :placeholder="promptPlaceholderText"
+            @input="onPromptInput"
           ></textarea>
+          <span v-if="activeTemplate" class="field-tip">
+            <template v-if="templateHasSlot">模板正文含 <code v-pre>{{prompt}}</code>：这里的描述会填入该位置。</template>
+            <template v-else>这里的描述会追加到模板提示词末尾，可按需留空。</template>
+          </span>
         </div>
 
         <div class="field">
@@ -419,15 +814,27 @@ onBeforeUnmount(() => {
             <span class="field-label">负向提示词</span>
             <span class="field-note">可选</span>
           </div>
-          <input v-model="form.negativePrompt" type="text" :disabled="running" placeholder="不想出现的内容，可留空" @input="onFormEdit" />
+          <input
+            v-model="form.negativePrompt"
+            type="text"
+            :disabled="running"
+            :placeholder="activeTemplate ? '留空则沿用模板默认负向词' : '不想出现的内容，可留空'"
+            @input="onFormEdit"
+          />
+          <span v-if="activeTemplate && !form.negativePrompt.trim() && templateDefaultNegative" class="field-tip">
+            留空则使用模板默认负向词：{{ templateDefaultNegative }}
+          </span>
         </div>
 
         <div class="batch-row-2">
           <div class="field">
-            <div class="field-head"><span class="field-label">风格</span></div>
-            <select v-model="form.style" :disabled="running" @change="onFormEdit">
+            <div class="field-head">
+              <span class="field-label">风格</span>
+            </div>
+            <select v-model="form.style" name="style" aria-label="画面风格" :disabled="running" @change="onStyleChange">
               <option v-for="s in styleOptions" :key="s.id" :value="s.id">{{ s.label }}</option>
             </select>
+            <span v-if="activeTemplate && templateStyleLabel" class="field-tip">选择其他风格会覆盖模板自带风格。</span>
           </div>
           <div class="field">
             <div class="field-head"><span class="field-label">并发数</span></div>
@@ -441,12 +848,12 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <div class="field">
+        <div v-if="!activeTemplate" class="field">
           <div class="field-head">
             <span class="field-label">提示词 Skill</span>
             <span class="field-note">整批共用，统一画风</span>
           </div>
-          <select :value="form.skill" :disabled="running" @change="onSkillChange($event.target.value)">
+          <select :value="form.skill" name="skill" aria-label="提示词 Skill" :disabled="running" @change="onSkillChange($event.target.value)">
             <option value="">不使用</option>
             <option v-for="s in skillOptions" :key="s.id" :value="s.id">{{ s.label || s.name }}</option>
           </select>
@@ -478,7 +885,7 @@ onBeforeUnmount(() => {
             step="0.05"
             :style="{ '--fill': `${((Number(form.strength) - 0.2) / 0.75) * 100}%` }"
             :disabled="running"
-            @input="onFormEdit"
+            @input="onStrengthInput"
           />
           <span class="field-tip">当前图片模型若不接收该参数则仅作记录；数值越小越贴近原图。</span>
         </div>
@@ -489,7 +896,7 @@ onBeforeUnmount(() => {
 
         <div class="batch-actions">
           <button type="button" class="primary" :disabled="running || inputPending" @click="start(0)">
-            <svg class="ic"><use href="#i-spark" /></svg><span>开始批量处理</span>
+            <svg class="ic"><use href="#i-spark" /></svg><span>{{ activeTemplate ? '用此模板批量处理' : '开始批量处理' }}</span>
           </button>
           <button type="button" class="ghost-btn" :disabled="running || inputPending" @click="start(10)">
             <svg class="ic"><use href="#i-play" /></svg><span>试跑 10 张</span>
@@ -568,7 +975,7 @@ onBeforeUnmount(() => {
             <template v-if="recent.length">
               <button
                 v-for="r in recent"
-                :key="`${dirIn}-${r.rel}-${r.updatedAt}`"
+                :key="`${dirIn}-${r.libId || r.rel}-${r.updatedAt}`"
                 type="button"
                 class="batch-recent-item"
                 :class="{ 'is-bad': r.state === 'failed' }"
@@ -607,8 +1014,22 @@ onBeforeUnmount(() => {
           <div v-else class="batch-image batch-image-message">{{ preview.error || '处理失败' }}</div>
         </figure>
       </div>
+      <div class="batch-preview-foot">
+        <span class="batch-preview-tip">左为原图，右为处理结果；点击空白处或按 Esc 关闭。</span>
+        <button type="button" class="ghost-btn" @click="closePreview">关闭</button>
+      </div>
     </template>
   </dialog>
+
+  <LibraryPicker
+    v-if="libraryOpen"
+    kind="image"
+    :multiple="true"
+    :initial="libraryInitial"
+    title="从素材库选择要批量处理的图片"
+    @close="libraryOpen = false"
+    @confirm="onLibraryPick"
+  />
 
   <div class="toast" :class="[{ show: toastVisible }, toastType]" role="status" aria-live="polite">{{ toastText }}</div>
 </template>

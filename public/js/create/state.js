@@ -3,12 +3,21 @@
 // 视图改由 CreateApp.vue 及各子组件按 state 渲染，不再手写 innerHTML。
 
 import { reactive, watch, nextTick } from 'vue';
-import { fetchConfig, createTask, pollTask, fetchSettings, saveSettings, createSkill, deleteSkill } from '../api.js';
+import { fetchConfig, createTask, pollTask, fetchTask, fetchTasks, fetchSettings, saveSettings, createSkill, deleteSkill } from '../api.js';
 import * as db from '../store.js';
 import * as saver from '../saver.js';
 import { stamp, extFromMime, downloadUrl, copyText } from '../ui.js';
 import { uploadVideoAsset } from '../video/api.js';
 import { normalizeVideoResolution } from '../video-models.js';
+import { fetchLibraryItem, libraryItemToFile, uploadLibraryFile } from '../library-api.js';
+import { libraryParamsFromItem } from '../library-params.js';
+import { previewTemplate } from '../templates/api.js';
+import {
+  defaultTemplateValues,
+  normalizeTemplateValues,
+  templateNeedsPrompt,
+  validateTemplateFields,
+} from '../templates/fields.js';
 
 export async function editVideo(item) {
   if (item.kind !== 'video' || item.frames?.length) return;
@@ -157,6 +166,14 @@ export const state = reactive({
   skill: '',
   skillStyle: '',
   skills: [], // 由 /api/config 提供：本地 skills/ 目录加载的提示词 Skill
+  // 作图模板（由 /api/config 的 templates 提供；模板与 Skill 互斥，选模板时不使用 Skill）
+  templates: [],
+  templateId: '',
+  templateName: '',
+  templateVersion: 0,
+  templateValues: {},
+  templateSnapshot: null,
+  templatePreview: { open: false, loading: false, error: '', prompt: '', negativePrompt: '' },
   count: 1,
   seed: '',
   strength: 0.65,
@@ -177,8 +194,19 @@ export const state = reactive({
   focusPromptNonce: 0, // 演示文案填入后让输入框获得焦点
   toast: { show: false, text: '', type: '' },
   rail: { items: [], open: false, hidden: false },
+  // 最近任务与刷新续看：服务端任务落盘 data/tasks/（保留 24 小时）
+  taskCenter: {
+    open: false,
+    loading: false,
+    error: '',
+    list: [], // 最近任务摘要（GET /api/tasks）
+    activeTaskId: '', // 当前页面正在跟踪的任务 id（刷新后从本机偏好恢复）
+    imported: {}, // 已载入过（历史中有记录）的任务 id
+    importing: '', // 正在载入结果的任务 id
+  },
   lightbox: { open: false, item: null, source: 'session' },
   refine: { open: false, base: null, count: 1, strength: 0.35, prompt: '' },
+  library: { saving: {}, saved: {} }, // 作品存入素材库：进行中 / 已存入标记（按作品 id）
   skillSave: { open: false, saving: false, name: '', description: '', error: '' }, // 存为自定义 Skill 弹窗
   skillDelete: { open: false, deleting: false, target: null, error: '' }, // 删除自定义 Skill 确认弹窗
   settings: {
@@ -221,6 +249,170 @@ export function toast(message, type = 'info') {
     },
     type === 'error' ? 4600 : 2600
   );
+}
+
+/* ============================================================
+   作图模板（选择、字段值、默认参数带入与提示词预览）
+   ============================================================ */
+
+// 用户手动改过的参数：模板 defaults 只带入未手动改过的项，避免覆盖已调参数
+const templateTouched = { ratio: false, count: false, strength: false, negative: false };
+let templatePreviewSeq = 0;
+let templatePreviewTimer = null;
+
+function resetTemplateTouched() {
+  templateTouched.ratio = false;
+  templateTouched.count = false;
+  templateTouched.strength = false;
+  templateTouched.negative = false;
+}
+
+export function markTemplateTouched(key) {
+  if (Object.prototype.hasOwnProperty.call(templateTouched, key)) templateTouched[key] = true;
+}
+
+/** 当前选中的模板（未选或列表里已不存在时返回 null） */
+export function activeTemplate() {
+  if (!state.templateId) return null;
+  return state.templates.find((t) => t.id === state.templateId) || null;
+}
+
+/** 当前模式是否启用模板（模板首期只支持图片生成） */
+export function templateActive() {
+  return Boolean(activeTemplate()) && !isVideoMode();
+}
+
+/** 模板模式下主描述是否必填（含 {{prompt}} 占位，或模板正文为空时） */
+export function templatePromptNeeded() {
+  const tpl = activeTemplate();
+  return templateActive() && tpl ? templateNeedsPrompt(tpl) : false;
+}
+
+function currentTemplateSnapshot() {
+  const tpl = activeTemplate();
+  if (!tpl) return null;
+  return {
+    id: tpl.id,
+    name: tpl.name,
+    version: tpl.version,
+    values: { ...(state.templateValues || {}) },
+  };
+}
+
+function syncTemplateSnapshot() {
+  state.templateSnapshot = currentTemplateSnapshot();
+}
+
+function clearTemplatePreviewState() {
+  templatePreviewSeq++;
+  if (templatePreviewTimer) {
+    clearTimeout(templatePreviewTimer);
+    templatePreviewTimer = null;
+  }
+  state.templatePreview.loading = false;
+  state.templatePreview.error = '';
+  state.templatePreview.prompt = '';
+  state.templatePreview.negativePrompt = '';
+}
+
+function clearTemplateSelection() {
+  state.templateId = '';
+  state.templateName = '';
+  state.templateVersion = 0;
+  state.templateValues = {};
+  state.templateSnapshot = null;
+  clearTemplatePreviewState();
+}
+
+function applyTemplateDefaults(tpl) {
+  const defaults = tpl?.defaults || {};
+  if (!tpl || isVideoMode()) return;
+  if (!templateTouched.ratio && typeof defaults.ratio === 'string') {
+    const allowed = RATIO_SETS[state.mode] || [];
+    // 逐张处理依赖「原图尺寸」，不覆盖画幅
+    const lockedByPerRef = state.mode === 'image2image' && state.perRef;
+    if (!lockedByPerRef && allowed.includes(defaults.ratio)) setRatio(defaults.ratio);
+  }
+  const count = Number(defaults.count);
+  if (!templateTouched.count && Number.isInteger(count) && count >= 1 && count <= 10) {
+    state.count = count;
+  }
+  const strength = Number(defaults.strength);
+  if (!templateTouched.strength && Number.isFinite(strength)) {
+    state.strength = Math.max(0.2, Math.min(0.95, strength));
+  }
+}
+
+export function onTemplateChange(value) {
+  const tpl = state.templates.find((t) => t.id === value) || null;
+  clearTemplatePreviewState();
+  if (!tpl) {
+    clearTemplateSelection();
+    toast('已切回纯提示词模式，可继续使用提示词 Skill', 'ok');
+    return;
+  }
+  state.templateId = tpl.id;
+  state.templateName = tpl.name;
+  state.templateVersion = tpl.version;
+  state.templateValues = defaultTemplateValues(tpl.fields || []);
+  syncTemplateSnapshot();
+  applyTemplateDefaults(tpl);
+  syncSizeInputs();
+  toast(`已选择模板「${tpl.name}」`, 'ok');
+  if (state.templatePreview.open) scheduleTemplatePreview();
+}
+
+export function onTemplateValues(values) {
+  const tpl = activeTemplate();
+  if (!tpl) return;
+  state.templateValues = normalizeTemplateValues(tpl.fields || [], values);
+  syncTemplateSnapshot();
+  scheduleTemplatePreview();
+}
+
+export async function refreshTemplatePreview() {
+  const tpl = activeTemplate();
+  if (!tpl) return;
+  if (templatePreviewTimer) {
+    clearTimeout(templatePreviewTimer);
+    templatePreviewTimer = null;
+  }
+  const seq = ++templatePreviewSeq;
+  state.templatePreview.loading = true;
+  state.templatePreview.error = '';
+  try {
+    const res = await previewTemplate({
+      templateId: tpl.id,
+      templateValues: { ...state.templateValues },
+      style: state.style,
+      prompt: state.prompt.trim(),
+    });
+    if (seq !== templatePreviewSeq) return;
+    state.templatePreview.prompt = res.prompt || '';
+    state.templatePreview.negativePrompt = res.negativePrompt || '';
+  } catch (err) {
+    if (seq !== templatePreviewSeq) return;
+    state.templatePreview.error = err?.message || '模板提示词预览失败';
+    state.templatePreview.prompt = '';
+    state.templatePreview.negativePrompt = '';
+  } finally {
+    if (seq === templatePreviewSeq) state.templatePreview.loading = false;
+  }
+}
+
+export function scheduleTemplatePreview() {
+  if (!state.templatePreview.open || !activeTemplate()) return;
+  if (templatePreviewTimer) clearTimeout(templatePreviewTimer);
+  templatePreviewTimer = setTimeout(() => {
+    templatePreviewTimer = null;
+    refreshTemplatePreview();
+  }, 350);
+}
+
+export function toggleTemplatePreview() {
+  state.templatePreview.open = !state.templatePreview.open;
+  if (state.templatePreview.open) refreshTemplatePreview();
+  else clearTemplatePreviewState();
 }
 
 /* ============================================================
@@ -270,6 +462,8 @@ function draftPayload() {
     style: state.style,
     skill: state.skill,
     skillStyle: state.skillStyle,
+    templateId: state.templateId,
+    templateValues: { ...state.templateValues },
     count: state.count,
     seed: state.seed,
     strength: state.strength,
@@ -331,6 +525,11 @@ function applyStoredDraft(raw) {
   // Skill 列表要等 loadConfig() 才拿到，这里先保留，加载配置后再校验/清空
   if (typeof d.skill === 'string') state.skill = d.skill.trim().toLowerCase().slice(0, 64);
   if (typeof d.skillStyle === 'string') state.skillStyle = d.skillStyle.slice(0, 500);
+  // 模板列表要等 loadConfig() 才拿到，这里先保留 id 与字段值，加载配置后再校验
+  if (typeof d.templateId === 'string') state.templateId = d.templateId.trim().slice(0, 64);
+  if (d.templateValues && typeof d.templateValues === 'object' && !Array.isArray(d.templateValues)) {
+    state.templateValues = { ...d.templateValues };
+  }
   if (Number.isFinite(Number(d.count))) state.count = Math.max(1, Math.min(10, Math.round(Number(d.count))));
   if (typeof d.seed === 'string' || typeof d.seed === 'number')
     state.seed = String(d.seed).replace(/[^\d]/g, '').slice(0, 10);
@@ -369,6 +568,9 @@ export async function resetParams() {
   state.style = 'none';
   state.skill = '';
   state.skillStyle = '';
+  resetTemplateTouched();
+  clearTemplateSelection();
+  state.templatePreview.open = false;
   state.count = 1;
   state.seed = '';
   state.strength = 0.65;
@@ -709,6 +911,7 @@ export function onSeedInput(e) {
 
 export function onRatioChange(value) {
   if (!RATIO_SETS[state.mode].includes(value)) return;
+  markTemplateTouched('ratio');
   if (value === 'custom' && !state.customSize) {
     const [w, h] = displayedSize();
     state.customSize = { width: w, height: h };
@@ -719,6 +922,7 @@ export function onRatioChange(value) {
 
 export function onStyleChange(value) {
   if (state.styles.some((s) => s.id === value)) state.style = value;
+  scheduleTemplatePreview();
 }
 
 /** 选中自定义 Skill 时自动带入保存的描述与参数（不覆盖已经填写的描述） */
@@ -874,7 +1078,10 @@ export async function confirmSkillDelete() {
 
 export function onPerRefChange(e) {
   state.perRef = e.target.checked;
-  if (state.perRef) setRatio('source');
+  if (state.perRef) {
+    markTemplateTouched('ratio');
+    setRatio('source');
+  }
 }
 
 export function selectMode(mode) {
@@ -990,6 +1197,37 @@ export async function addFiles(kind, files) {
   }
 }
 
+/** 从素材库选择图片后写入表单：参考图与首帧图复用与上传相同的压缩/记录流程 */
+export async function addLibraryItems(kind, items) {
+  const list = Array.isArray(items) ? items.filter(Boolean) : [];
+  if (!list.length) return;
+  if (kind === 'ref') {
+    const room = state.maxRef - state.refImages.length;
+    if (room <= 0) {
+      toast(`参考图最多 ${state.maxRef} 张`, 'error');
+      return;
+    }
+    const picked = list.slice(0, room);
+    if (list.length > room) toast(`参考图最多 ${state.maxRef} 张，已忽略多余的 ${list.length - room} 张`);
+    const files = [];
+    for (const item of picked) {
+      try {
+        files.push(await libraryItemToFile(item));
+      } catch (err) {
+        toast(err?.message || `读取素材「${item.name}」失败`, 'error');
+      }
+    }
+    if (files.length) await addFiles('ref', files);
+  } else {
+    try {
+      const file = await libraryItemToFile(list[0]);
+      await addFiles('frame', [file]);
+    } catch (err) {
+      toast(err?.message || '读取素材失败', 'error');
+    }
+  }
+}
+
 export function removeRef(index) {
   state.refImages.splice(index, 1);
   state.refDims.splice(index, 1);
@@ -1050,6 +1288,22 @@ export async function loadConfig() {
         state.skillStyle = '';
       }
     }
+    if (Array.isArray(config.templates)) {
+      state.templates = config.templates;
+      if (state.templateId) {
+        const tpl = state.templates.find((t) => t.id === state.templateId);
+        if (!tpl) {
+          clearTemplateSelection();
+          toast('所选模板已删除或不可用，已切回纯提示词', 'error');
+        } else {
+          state.templateName = tpl.name;
+          state.templateVersion = tpl.version;
+          state.templateValues = normalizeTemplateValues(tpl.fields || [], state.templateValues);
+          syncTemplateSnapshot();
+          scheduleTemplatePreview();
+        }
+      }
+    }
     syncSizeInputs();
     return config;
   } catch (err) {
@@ -1078,6 +1332,13 @@ function ratioDims(params) {
 
 export function buildParams() {
   const custom = state.ratio === 'custom' && state.customSize ? { ...state.customSize } : null;
+  const useTemplate = templateActive();
+  const templateParams = useTemplate
+    ? { templateId: state.templateId, templateValues: { ...state.templateValues } }
+    : {};
+  const skillParams = useTemplate
+    ? { skill: '', skillStyle: '' }
+    : { skill: state.skill, skillStyle: state.skillStyle.trim() };
   const base = {
     prompt: state.prompt.trim(),
     ratio: state.ratio,
@@ -1090,8 +1351,8 @@ export function buildParams() {
       negativePrompt: state.negative.trim(),
       count: state.count,
       style: state.style,
-      skill: state.skill,
-      skillStyle: state.skillStyle.trim(),
+      ...skillParams,
+      ...templateParams,
     };
   }
   if (state.mode === 'image2image') {
@@ -1100,8 +1361,8 @@ export function buildParams() {
       negativePrompt: state.negative.trim(),
       count: state.perRef ? Math.max(1, state.refImages.length) : state.count,
       style: state.style,
-      skill: state.skill,
-      skillStyle: state.skillStyle.trim(),
+      ...skillParams,
+      ...templateParams,
       refImages: state.refImages.slice(),
       // 转为普通对象：reactive 代理无法被 IndexedDB 的结构化克隆写入历史记录
       refSizes: state.refImages.map((_, i) => {
@@ -1130,9 +1391,15 @@ export function buildParams() {
 }
 
 export function validate() {
+  const tpl = templateActive() ? activeTemplate() : null;
   if (state.mode === 'image2image' && !state.refImages.length) return '请先上传参考图';
-  if (state.mode === 'image2image' && !state.prompt.trim()) return '请填写修改描述';
-  if (state.mode === 'text2image' && !state.prompt.trim()) return '请填写画面描述';
+  if (tpl) {
+    const fieldError = validateTemplateFields(tpl.fields || [], state.templateValues);
+    if (fieldError) return fieldError;
+  }
+  const promptMissing = !state.prompt.trim() && !(tpl && !templateNeedsPrompt(tpl));
+  if (state.mode === 'image2image' && promptMissing) return '请填写修改描述';
+  if (state.mode === 'text2image' && promptMissing) return '请填写画面描述';
   if (state.mode === 'text2video' && !state.prompt.trim()) return '请填写视频描述';
   if (state.mode === 'image2video' && !state.prompt.trim() && !state.firstFrame)
     return '请填写运镜描述或上传首帧图';
@@ -1204,17 +1471,33 @@ function normalizeItem(raw, params, kind, dimsOverride) {
   };
 }
 
-/** 把一次生成结果加入画布、写入本地历史，并在指定了保存文件夹时自动落盘 */
-function acceptItems(items) {
+/**
+ * 把一次生成结果加入画布、写入本地历史，并在指定了保存文件夹时自动落盘。
+ * skipTaskIndices 传入同一任务已在历史中的结果序号：这些项只进画布，不重复写 IndexedDB；
+ * persistHistory=false 完全不写历史；autoSave=false 避免重复写入保存文件夹。
+ */
+function acceptItems(items, { persistHistory = true, autoSave = true, skipTaskIndices = null } = {}) {
   const tasks = items.map((item) => {
     state.results.push(item);
-    return saveRecord(item);
+    if (!persistHistory) return Promise.resolve(true);
+    // 历史中已保存过的同一任务结果（按 taskId + taskIndex）跳过写入，只进画布
+    if (item.taskId && Number.isInteger(item.taskIndex) && skipTaskIndices?.has(item.taskIndex)) {
+      return Promise.resolve(true);
+    }
+    return saveRecord(item).then((ok) => {
+      if (ok && item.taskId) state.taskCenter.imported[item.taskId] = true;
+      return ok;
+    });
   });
-  Promise.all(tasks).then(async (results) => {
-    await loadRail();
-    if (results.some((ok) => !ok)) toast('作品已生成，但历史记录保存失败', 'error');
+  const done = Promise.all(tasks).then(async (results) => {
+    if (persistHistory) {
+      await loadRail();
+      if (results.some((ok) => !ok)) toast('作品已生成，但历史记录保存失败', 'error');
+    }
+    return results;
   });
-  if (state.saveDirName && items.length) autoSaveItems(items);
+  if (autoSave && state.saveDirName && items.length) autoSaveItems(items);
+  return done;
 }
 
 /** 生成完成后自动把结果写入已指定的保存文件夹（同名自动追加序号，不覆盖） */
@@ -1324,6 +1607,342 @@ async function attachVideoPoster(item, fallback = null) {
   return item;
 }
 
+/** 用服务端解析后的最终参数（模板组装后的提示词、负向词、默认值、模板快照）补全写入历史的参数 */
+function historyParamsOf(params, resolved) {
+  if (!resolved || typeof resolved !== 'object') return params;
+  const out = { ...params };
+  if (typeof resolved.prompt === 'string' && resolved.prompt) out.prompt = resolved.prompt;
+  if (typeof resolved.negativePrompt === 'string') out.negativePrompt = resolved.negativePrompt;
+  if (typeof resolved.ratio === 'string' && resolved.ratio) out.ratio = resolved.ratio;
+  if (Number.isFinite(Number(resolved.count)) && Number(resolved.count) > 0) out.count = Number(resolved.count);
+  if (Number.isFinite(Number(resolved.strength))) out.strength = Number(resolved.strength);
+  if (resolved.template && typeof resolved.template === 'object') {
+    out.template = { ...resolved.template, extraPrompt: params.prompt || '' };
+    out.templateValues = { ...(resolved.templateValues || resolved.template.values || {}) };
+    // 历史里保留用户显式选择的画面风格，方便「用同样参数再来一张」复现风格覆盖
+    out.style = params.style || 'none';
+  } else if (typeof resolved.style === 'string' && resolved.style) {
+    out.style = resolved.style;
+  }
+  if (typeof resolved.quality === 'string' && resolved.quality) out.quality = resolved.quality;
+  return out;
+}
+
+/* ============================================================
+   最近任务与刷新续看（服务端任务落盘 data/tasks/，保留 24 小时）
+   ============================================================ */
+
+const ACTIVE_TASK_PREF = 'active-task';
+const TASK_KIND_LABELS = {
+  text2image: '文生图',
+  image2image: '图生图',
+  text2video: '文生视频',
+  image2video: '图生视频',
+};
+const TASK_STATUS_LABELS = {
+  queued: '排队中',
+  running: '生成中',
+  succeeded: '已完成',
+  failed: '已失败',
+};
+let taskCenterTimer = null;
+let taskListBusy = false;
+
+export function taskKindLabel(kind) {
+  return TASK_KIND_LABELS[kind] || '生成任务';
+}
+
+export function taskStatusLabel(status) {
+  return TASK_STATUS_LABELS[status] || status || '';
+}
+
+export function taskTimeLabel(ts) {
+  const t = Number(ts);
+  if (!t) return '';
+  const diff = Date.now() - t;
+  if (diff >= 0 && diff < 60000) return '刚刚';
+  if (diff >= 0 && diff < 3600000) return `${Math.floor(diff / 60000)} 分钟前`;
+  const d = new Date(t);
+  const p = (n) => String(n).padStart(2, '0');
+  const hm = `${p(d.getHours())}:${p(d.getMinutes())}`;
+  if (d.toDateString() === new Date().toDateString()) return `今天 ${hm}`;
+  return `${d.getMonth() + 1}-${d.getDate()} ${hm}`;
+}
+
+async function rememberActiveTask(id, kind) {
+  if (!id) return;
+  state.taskCenter.activeTaskId = id;
+  try {
+    await db.setPref(ACTIVE_TASK_PREF, { id, kind: kind || '', createdAt: Date.now() });
+  } catch {
+    // 偏好写入失败不影响任务本身
+  }
+}
+
+async function forgetActiveTask(id = '') {
+  if (id && state.taskCenter.activeTaskId && state.taskCenter.activeTaskId !== id) return;
+  state.taskCenter.activeTaskId = '';
+  try {
+    await db.delPref(ACTIVE_TASK_PREF);
+  } catch {
+    // 忽略清理失败
+  }
+}
+
+/** 历史记录里已经保存过的同一任务结果序号集合（按 taskId + taskIndex 逐项去重） */
+async function taskHistoryIndices(taskId) {
+  const indices = new Set();
+  if (!taskId) return indices;
+  try {
+    const records = await db.list(120);
+    for (const r of records) {
+      if (r?.taskId === taskId && Number.isInteger(r.taskIndex)) indices.add(r.taskIndex);
+    }
+  } catch {
+    // 读取失败时按没有历史处理（最坏情况为重复保存，不丢结果）
+  }
+  return indices;
+}
+
+/** 由任务 resolved 摘要重建写入画布/历史所需的参数（不含参考图等大字段） */
+function paramsFromTaskInfo(info) {
+  const r = info?.resolved || {};
+  const fallbackCount = Array.isArray(info?.items) && info.items.length ? info.items.length : 1;
+  return {
+    prompt: r.prompt || '',
+    negativePrompt: r.negativePrompt || '',
+    ratio: r.ratio || (info?.kind === 'image2image' ? 'source' : '1:1'),
+    count: Number(r.count) > 0 ? Number(r.count) : fallbackCount,
+    strength: Number.isFinite(Number(r.strength)) ? Number(r.strength) : state.strength,
+    style: r.style || 'none',
+    skillStyle: r.skillStyle || '',
+    quality: r.quality || '',
+    template: r.template || null,
+    templateValues: r.templateValues || null,
+  };
+}
+
+/** 把 /api/task/:id 的结果项转换成画布作品 */
+async function itemsFromTaskInfo(info) {
+  const params = paramsFromTaskInfo(info);
+  const kind = info?.kind || 'text2image';
+  return Promise.all(
+    (info?.items || []).map(async (raw, index) => {
+      const dims = raw?.width && raw?.height ? [raw.width, raw.height] : undefined;
+      const item = normalizeItem(raw, params, kind, dims);
+      item.taskId = info.id;
+      item.taskIndex = index;
+      return attachVideoPoster(item, raw?.poster || null);
+    })
+  );
+}
+
+/** 读取当前账号最近任务摘要；silent=true 时不显示加载态与错误（定时刷新用） */
+export async function refreshTaskCenter({ silent = false } = {}) {
+  if (taskListBusy) return;
+  taskListBusy = true;
+  if (!silent) {
+    state.taskCenter.loading = true;
+    state.taskCenter.error = '';
+  }
+  try {
+    const data = await fetchTasks(30);
+    state.taskCenter.list = Array.isArray(data?.tasks) ? data.tasks : [];
+    state.taskCenter.error = '';
+  } catch (err) {
+    if (!silent) state.taskCenter.error = err?.message || '读取最近任务失败';
+  } finally {
+    taskListBusy = false;
+    if (!silent) state.taskCenter.loading = false;
+  }
+}
+
+function stopTaskCenterTimer() {
+  if (taskCenterTimer) {
+    clearInterval(taskCenterTimer);
+    taskCenterTimer = null;
+  }
+}
+
+export function openTaskCenter() {
+  state.taskCenter.open = true;
+  refreshTaskCenter();
+  stopTaskCenterTimer();
+  taskCenterTimer = setInterval(() => {
+    if (!state.taskCenter.open) return;
+    const hasLive = state.taskCenter.list.some((t) => t.status === 'queued' || t.status === 'running');
+    if (hasLive || state.taskCenter.activeTaskId) refreshTaskCenter({ silent: true });
+  }, 2000);
+}
+
+export function closeTaskCenter() {
+  state.taskCenter.open = false;
+  stopTaskCenterTimer();
+}
+
+/** 页面卸载时清理定时器（模块状态保留） */
+export function disposeTaskCenter() {
+  stopTaskCenterTimer();
+}
+
+/** 把已完成任务的结果载入画布；历史记录里已有该任务结果时不重复保存 */
+export async function loadTaskResults(taskId) {
+  const id = String(taskId || '');
+  if (!id) return false;
+  if (state.taskCenter.importing) {
+    toast('正在载入其他任务的结果，请稍候', 'error');
+    return false;
+  }
+  state.taskCenter.importing = id;
+  try {
+    const info = await fetchTask(id);
+    if (info.status !== 'succeeded') throw new Error(info.error || '任务尚未完成，暂时无法载入');
+    const items = await itemsFromTaskInfo(info);
+    if (!items.length) throw new Error('该任务没有可载入的结果');
+    const existingIndices = await taskHistoryIndices(id);
+    const anyExisting = existingIndices.size > 0;
+    const allExisting = items.every((item) => existingIndices.has(item.taskIndex));
+    await acceptItems(items, { skipTaskIndices: existingIndices, autoSave: !anyExisting });
+    state.taskCenter.imported[id] = true;
+    toast(
+      allExisting
+        ? `已载入 ${items.length} 个作品到画布（历史记录中已有该任务结果，未重复保存）`
+        : anyExisting
+          ? `已载入 ${items.length} 个作品到画布（已跳过历史中已有的结果）`
+          : `已载入 ${items.length} 个作品到画布`,
+      'ok'
+    );
+    await refreshTaskCenter({ silent: true });
+    return true;
+  } catch (err) {
+    toast(err?.message || '载入任务结果失败', 'error');
+    return false;
+  } finally {
+    state.taskCenter.importing = '';
+  }
+}
+
+/**
+ * 开始跟踪一个任务：显示占位卡并轮询到终态，成功后写入画布与本地历史。
+ * 用于刷新后恢复上次任务，以及从最近任务面板继续查看进行中的任务。
+ */
+async function followTask(taskId, info) {
+  const id = String(taskId || '');
+  if (!id || !info) return false;
+  const status = info.status;
+  if (status === 'succeeded') return loadTaskResults(id);
+  if (status !== 'queued' && status !== 'running') {
+    await forgetActiveTask(id);
+    if (info.error) toast(info.error, 'error');
+    refreshTaskCenter({ silent: true });
+    return false;
+  }
+  if (state.busy) return false;
+
+  const kind = info.kind || 'text2image';
+  const resolved = info.resolved || {};
+  const count = Math.max(1, Number(resolved.count) || 1);
+  const ratio = resolved.ratio || (kind === 'image2image' ? 'source' : '1:1');
+  const placeholderIds = addPlaceholders(count, RATIO_DIMS[ratio] || undefined);
+  state.taskCenter.activeTaskId = id;
+  setBusy(true);
+  await rememberActiveTask(id, kind);
+  try {
+    const result = await pollTask(id, (tick) => placeholderIds.forEach((pid) => updatePlaceholder(pid, tick)));
+    if (result.status !== 'succeeded') throw new Error(result.error || '生成失败');
+    removePlaceholders(placeholderIds);
+    const items = await itemsFromTaskInfo(result);
+    if (!items.length) throw new Error('未返回任何结果');
+    const existingIndices = await taskHistoryIndices(id);
+    const anyExisting = existingIndices.size > 0;
+    await acceptItems(items, { skipTaskIndices: existingIndices, autoSave: !anyExisting });
+    state.taskCenter.imported[id] = true;
+    toast(
+      anyExisting
+        ? `已恢复上次任务：${items.length} 个作品（历史记录中已有，未重复保存）`
+        : `已恢复上次任务：${items.length} 个作品`,
+      'ok'
+    );
+    return true;
+  } catch (err) {
+    toast(err?.message || '恢复任务失败', 'error');
+    return false;
+  } finally {
+    removePlaceholders(placeholderIds);
+    await forgetActiveTask(id);
+    setBusy(false);
+    refreshTaskCenter({ silent: true });
+  }
+}
+
+/** 最近任务面板点击操作：已完成任务载入画布，进行中任务继续查看直到完成 */
+export async function followTaskFromCenter(taskId) {
+  const id = String(taskId || '');
+  if (!id) return;
+  if (state.taskCenter.importing) return;
+  if (state.busy) {
+    toast('正在生成中，请稍候', 'error');
+    return;
+  }
+  const summary = state.taskCenter.list.find((t) => t.id === id);
+  closeTaskCenter();
+  if (summary?.status === 'succeeded') {
+    await loadTaskResults(id);
+    return;
+  }
+  if (summary && summary.status !== 'queued' && summary.status !== 'running') {
+    if (summary.error) toast(summary.error, 'error');
+    return;
+  }
+  let info;
+  try {
+    info = await fetchTask(id);
+  } catch (err) {
+    toast(err?.message || '任务不存在或已过期', 'error');
+    refreshTaskCenter({ silent: true });
+    return;
+  }
+  await followTask(id, info);
+}
+
+/**
+ * 启动时恢复上次未结束的任务：刷新页面或关闭标签页后重新打开时，
+ * 若任务仍在进行则继续轮询；若已完成则载入画布（历史已有则不重复保存）；已中断则提示。
+ * 不阻塞页面挂载：由 initCreateState 在加载配置后调用且不 await。
+ */
+export async function initTaskCenter() {
+  let saved = null;
+  try {
+    saved = await db.getPref(ACTIVE_TASK_PREF);
+  } catch {
+    saved = null;
+  }
+  if (!saved?.id) return;
+  state.taskCenter.activeTaskId = saved.id;
+  let info = null;
+  try {
+    info = await fetchTask(saved.id);
+  } catch (err) {
+    if (err?.status === 404) await forgetActiveTask(saved.id);
+    // 其他错误（如服务暂时不可达）保留记录，下次打开再试
+    return;
+  }
+  if (info.status === 'succeeded') {
+    const ok = await loadTaskResults(saved.id);
+    await forgetActiveTask(saved.id);
+    if (!ok) refreshTaskCenter({ silent: true });
+    return;
+  }
+  if (info.status === 'queued' || info.status === 'running') {
+    await followTask(saved.id, info);
+    return;
+  }
+  // 已失败（例如服务重启导致中断，或生成出错）
+  await forgetActiveTask(saved.id);
+  if (info.error) toast(info.error, 'error');
+  refreshTaskCenter({ silent: true });
+}
+
 export async function generate() {
   const error = validate();
   if (error) {
@@ -1338,25 +1957,34 @@ export async function generate() {
     ? state.refImages.map((_, index) => addPlaceholder(state.refDims[index] ? [state.refDims[index].width, state.refDims[index].height] : undefined))
     : addPlaceholders(expectedCount);
   setBusy(true);
+  let taskId = '';
   try {
-    const { taskId } = await createTask(kind, params);
+    ({ taskId } = await createTask(kind, params));
+    await rememberActiveTask(taskId, kind);
+    if (state.taskCenter.open) refreshTaskCenter({ silent: true });
     const result = await pollTask(taskId, (info) => placeholderIds.forEach((id) => updatePlaceholder(id, info)));
     if (result.status !== 'succeeded') throw new Error(result.error || '生成失败');
     removePlaceholders(placeholderIds);
+    const resolvedParams = historyParamsOf(params, result.resolved);
     const items = await Promise.all(
-      (result.items || []).map(async (raw) => {
-        const item = normalizeItem(raw, params, kind);
+      (result.items || []).map(async (raw, index) => {
+        const item = normalizeItem(raw, resolvedParams, kind);
+        item.taskId = taskId;
+        item.taskIndex = index;
         return attachVideoPoster(item, raw.poster || null);
       })
     );
     if (!items.length) throw new Error('未返回任何结果');
-    acceptItems(items);
+    await acceptItems(items);
     toast(`已生成 ${items.length} 个作品`, 'ok');
   } catch (err) {
     removePlaceholders(placeholderIds);
     toast(err.message || '生成失败', 'error');
   } finally {
+    removePlaceholders(placeholderIds);
+    if (taskId) await forgetActiveTask(taskId);
     setBusy(false);
+    if (state.taskCenter.open) refreshTaskCenter({ silent: true });
   }
 }
 
@@ -1461,6 +2089,49 @@ export async function downloadItem(item) {
     }
   }
   downloadUrl(item.url, filename);
+}
+
+/** 帧序列预览视频（模拟/分镜）没有实际视频文件，不能存入素材库 */
+export function canSaveToLibrary(item) {
+  if (!item) return false;
+  if (item.kind === 'video' && item.frames?.length && !/^data:video\//i.test(item.url || '')) return false;
+  return Boolean(item.url);
+}
+
+/** 把一张生成结果（图片或视频）复制进本机素材库，供后续创作/编辑/批量复用 */
+export async function saveItemToLibrary(item) {
+  if (!item || state.library.saving[item.id]) return;
+  if (state.library.saved[item.id]) {
+    toast('这个作品已经在素材库里了', 'ok');
+    return;
+  }
+  if (!canSaveToLibrary(item)) {
+    toast('预览视频没有实际视频文件，无法存入素材库', 'error');
+    return;
+  }
+  state.library.saving[item.id] = true;
+  try {
+    const blob = item.blob instanceof Blob ? item.blob : await (await fetch(item.url)).blob();
+    const ext = extFromMime(item.mime, item.kind);
+    const filename = `tatum-${stamp(new Date(item.createdAt || Date.now()))}.${ext}`;
+    const mime = item.mime || blob.type || (item.kind === 'video' ? 'video/mp4' : 'image/png');
+    const saved = await uploadLibraryFile(
+      new File([blob], filename, { type: mime }),
+      undefined,
+      libraryParamsFromItem(item)
+    );
+    state.library.saved[item.id] = saved?.id || true;
+    toast(`已存入素材库：${saved?.name || filename}`, 'ok');
+  } catch (err) {
+    if (err?.uploaded?.id) {
+      state.library.saved[item.id] = err.uploaded.id;
+      toast(err.message || '素材已入库，但生成参数保存失败', 'error');
+      return;
+    }
+    toast(`存入素材库失败：${err?.message || '未知原因'}`, 'error');
+  } finally {
+    state.library.saving[item.id] = false;
+  }
 }
 
 export async function copyPrompt(item, field = 'prompt') {
@@ -1608,20 +2279,31 @@ export async function runRefine() {
 
   const placeholderIds = addPlaceholders(state.refine.count, dims);
   setBusy(true);
+  let taskId = '';
   try {
-    const { taskId } = await createTask('image2image', jobParams);
+    ({ taskId } = await createTask('image2image', jobParams));
+    await rememberActiveTask(taskId, 'image2image');
+    if (state.taskCenter.open) refreshTaskCenter({ silent: true });
     const result = await pollTask(taskId, (info) => placeholderIds.forEach((id) => updatePlaceholder(id, info)));
     if (result.status !== 'succeeded') throw new Error(result.error || '修改失败');
     removePlaceholders(placeholderIds);
-    const items = (result.items || []).map((raw) => normalizeItem(raw, metaParams, 'image2image', dims));
+    const items = (result.items || []).map((raw, index) => {
+      const item = normalizeItem(raw, metaParams, 'image2image', dims);
+      item.taskId = taskId;
+      item.taskIndex = index;
+      return item;
+    });
     if (!items.length) throw new Error('未返回任何结果');
-    acceptItems(items);
+    await acceptItems(items);
     toast(`已生成 ${items.length} 个修改结果`, 'ok');
   } catch (err) {
     removePlaceholders(placeholderIds);
     toast(err.message || '修改失败', 'error');
   } finally {
+    removePlaceholders(placeholderIds);
+    if (taskId) await forgetActiveTask(taskId);
     setBusy(false);
+    if (state.taskCenter.open) refreshTaskCenter({ silent: true });
   }
 }
 
@@ -1649,42 +2331,174 @@ export function modeLabelOf(item) {
   return item.mode === 'image2image' ? '图生图' : '文生图';
 }
 
-export function reuseParams(item) {
-  const p = item.params || {};
-  closeLightbox();
-  state.mode =
-    item.kind === 'video'
+/** 素材库生成参数中的模式映射到创作页可用模式（局部重绘/编辑按图生图，需重新上传底图） */
+function libraryReuseMode(rawMode, item) {
+  const mode = String(rawMode || '');
+  if (['text2image', 'image2image', 'text2video', 'image2video'].includes(mode)) return mode;
+  if (mode === 'inpaint' || mode === 'edit') return 'image2image';
+  return item?.kind === 'video' ? 'text2video' : 'text2image';
+}
+
+/**
+ * 把一组生成参数回填到左侧表单（历史记录与素材库参数共用）。
+ * fromLibrary=true：参数来自素材库 meta.params（模板字段独立存放，且不含参考图/首帧图原始数据）。
+ * 返回 { tpl, templateMissing, missingRefs, missingFirstFrame } 供调用方给出提示。
+ */
+function applyParamsToForm(p = {}, { fromLibrary = false, item = null } = {}) {
+  state.mode = fromLibrary
+    ? libraryReuseMode(p.mode, item)
+    : item.kind === 'video'
       ? item.mode === 'text2video'
         ? 'text2video'
         : 'image2video'
       : item.mode === 'image2image'
         ? 'image2image'
         : 'text2image';
-  state.prompt = p.prompt || item.prompt || '';
-  state.negative = p.negativePrompt || '';
+
+  // 模板快照恢复：模板仍可见则恢复模板与字段值；已被删除则降级为纯提示词（用最终提示词）
+  resetTemplateTouched();
+  const rawSnap = p.template && typeof p.template === 'object' ? p.template : null;
+  const snapshot = rawSnap
+    ? {
+        id: rawSnap.id,
+        name: rawSnap.name || '',
+        version: rawSnap.version || 1,
+        values:
+          rawSnap.values && typeof rawSnap.values === 'object'
+            ? rawSnap.values
+            : p.templateValues && typeof p.templateValues === 'object'
+              ? p.templateValues
+              : {},
+        extraPrompt:
+          typeof rawSnap.extraPrompt === 'string'
+            ? rawSnap.extraPrompt
+            : typeof p.prompt === 'string'
+              ? p.prompt
+              : '',
+      }
+    : null;
+  const tpl = snapshot && !isVideoMode() ? state.templates.find((t) => t.id === snapshot.id) || null : null;
+  let templateMissing = false;
+  if (tpl) {
+    state.templateId = tpl.id;
+    state.templateName = tpl.name;
+    state.templateVersion = tpl.version;
+    state.templateValues = normalizeTemplateValues(tpl.fields || [], snapshot.values);
+    syncTemplateSnapshot();
+    clearTemplatePreviewState();
+  } else {
+    clearTemplateSelection();
+    state.templatePreview.open = false;
+    templateMissing = Boolean(snapshot);
+  }
+
+  state.prompt = tpl
+    ? snapshot.extraPrompt
+    : fromLibrary
+      ? p.promptFinal || p.prompt || item?.prompt || ''
+      : p.prompt || item?.prompt || '';
+  state.negative =
+    !tpl && templateMissing && fromLibrary
+      ? p.negativeFinal || p.negativePrompt || ''
+      : p.negativePrompt || '';
   const savedSize = p.ratio === 'custom' ? parseSizeValue(p.size?.width, p.size?.height) : null;
   if (savedSize) state.customSize = savedSize;
+  else if (fromLibrary) state.customSize = null;
   setRatio(savedSize ? 'custom' : p.ratio === 'custom' ? DEFAULT_RATIOS[state.mode] : p.ratio);
   state.style = state.styles.some((s) => s.id === p.style) ? p.style : 'none';
-  state.skill = state.skills.some((s) => s.id === p.skill) ? p.skill : '';
-  state.skillStyle = typeof p.skillStyle === 'string' ? p.skillStyle : '';
-  state.count = Math.min(10, Math.max(1, Number(p.count) || 2));
-  state.seed = p.seed || '';
-  state.strength = p.strength || 0.65;
+  state.skill = !tpl && state.skills.some((s) => s.id === p.skill) ? p.skill : '';
+  state.skillStyle = tpl ? '' : typeof p.skillStyle === 'string' ? p.skillStyle : '';
+  state.count = Math.min(10, Math.max(1, Number(p.count) || 1));
+  const seed = p.seed !== undefined && p.seed !== null ? String(p.seed).trim() : '';
+  state.seed = /^\d+$/.test(seed) ? seed : '';
+  state.strength =
+    p.strength !== undefined && p.strength !== null && Number.isFinite(Number(p.strength))
+      ? Number(p.strength)
+      : 0.65;
   state.resolution = normalizeResolution(p.resolution || '720p');
   state.duration = clampDuration(p.duration || 5);
-  if (state.mode === 'image2image' && Array.isArray(p.refImages)) {
-    state.refImages = p.refImages.slice();
-    state.refDims = p.refImages.map((_, i) => {
-      const size = Array.isArray(p.refSizes) ? p.refSizes[i] : null;
-      return size && size.width && size.height ? { width: size.width, height: size.height } : null;
-    });
-    state.perRef = Boolean(p.perRef) && p.refImages.length > 1;
+
+  let missingRefs = false;
+  let missingFirstFrame = false;
+  if (fromLibrary) {
+    // 素材库参数不保存参考图/首帧图原始数据，复用为图生图/图生视频时需重新上传
+    state.refImages = [];
+    state.refDims = [];
+    state.perRef = false;
+    state.firstFrame = '';
+    missingRefs = state.mode === 'image2image';
+    missingFirstFrame = state.mode === 'image2video';
+  } else {
+    if (state.mode === 'image2image' && Array.isArray(p.refImages)) {
+      state.refImages = p.refImages.slice();
+      state.refDims = p.refImages.map((_, i) => {
+        const size = Array.isArray(p.refSizes) ? p.refSizes[i] : null;
+        return size && size.width && size.height ? { width: size.width, height: size.height } : null;
+      });
+      state.perRef = Boolean(p.perRef) && p.refImages.length > 1;
+    }
+    if (state.mode === 'image2video') state.firstFrame = p.firstFrame || '';
   }
-  if (state.mode === 'image2video') state.firstFrame = p.firstFrame || '';
   syncSizeInputs();
   hydrateRefDims();
-  toast('参数已回填到左侧面板', 'ok');
+  return { tpl, templateMissing, missingRefs, missingFirstFrame };
+}
+
+export function reuseParams(item) {
+  const p = item.params || {};
+  closeLightbox();
+  const res = applyParamsToForm(p, { fromLibrary: false, item });
+  if (res.templateMissing) toast('模板已删除，已按原提示词恢复', 'error');
+  else if (res.tpl) {
+    toast(`参数与模板「${res.tpl.name}」已回填到左侧面板`, 'ok');
+    if (state.templatePreview.open) scheduleTemplatePreview();
+  } else toast('参数已回填到左侧面板', 'ok');
+}
+
+/** 读取 URL 上的 ?reuse=<素材ID> 并立即清理查询参数，避免刷新后重复回填 */
+function takeReuseQueryId() {
+  try {
+    const url = new URL(window.location.href);
+    if (!url.searchParams.has('reuse')) return '';
+    const raw = (url.searchParams.get('reuse') || '').trim();
+    url.searchParams.delete('reuse');
+    window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`);
+    return /^[a-f0-9-]{36}$/i.test(raw) ? raw : '';
+  } catch {
+    return '';
+  }
+}
+
+/** 启动时处理素材库「复用参数到创作页」：读取素材 meta.params 并回填表单 */
+export async function initLibraryReuseFromQuery() {
+  const id = takeReuseQueryId();
+  if (!id) return;
+  let item = null;
+  try {
+    item = await fetchLibraryItem(id);
+  } catch (err) {
+    toast(err?.message || '读取素材参数失败', 'error');
+    return;
+  }
+  const p = item?.params;
+  if (!p || typeof p !== 'object') {
+    toast('该素材没有可复用的生成参数', 'error');
+    return;
+  }
+  const res = applyParamsToForm(p, { fromLibrary: true, item });
+  if (res.templateMissing) {
+    toast('模板已删除，已按原提示词恢复', 'error');
+  } else {
+    const missing = [];
+    if (res.missingRefs) {
+      missing.push(`原参考图未保存${p.refCount ? `（共 ${p.refCount} 张）` : ''}，请重新上传参考图`);
+    }
+    if (res.missingFirstFrame) missing.push('原首帧图未保存，请重新上传首帧图');
+    if (missing.length) toast(`参数已回填；${missing.join('；')}`, 'info');
+    else if (res.tpl) toast(`已复用素材参数与模板「${res.tpl.name}」到左侧面板`, 'ok');
+    else toast('已复用素材参数到左侧面板', 'ok');
+  }
+  if (res.tpl && state.templatePreview.open) scheduleTemplatePreview();
 }
 
 /* ============================================================
@@ -1700,6 +2514,11 @@ export async function loadRail() {
   } catch {
     records = [];
   }
+  const imported = {};
+  for (const record of records) {
+    if (record?.taskId) imported[record.taskId] = true;
+  }
+  state.taskCenter.imported = imported;
   railUrls.forEach((url) => URL.revokeObjectURL(url));
   railUrls = [];
   const items = [];
@@ -1809,6 +2628,8 @@ async function saveRecord(item) {
   try {
     const record = {
       id: item.id,
+      taskId: item.taskId || '',
+      ...(item.taskId && Number.isInteger(item.taskIndex) ? { taskIndex: item.taskIndex } : {}),
       kind: item.kind,
       mode: item.mode,
       prompt: item.prompt,
@@ -1975,6 +2796,8 @@ export async function initCreateState() {
       state.style,
       state.skill,
       state.skillStyle,
+      state.templateId,
+      state.templateValues,
       state.count,
       state.seed,
       state.strength,
@@ -1996,8 +2819,17 @@ export async function initCreateState() {
     { deep: true }
   );
 
+  // 主描述变化时刷新已展开的模板最终提示词预览（含 {{prompt}} 替换 / 末尾追加）
+  watch(
+    () => state.prompt,
+    () => scheduleTemplatePreview()
+  );
+
   await loadConfig().catch(() => {});
   await loadRail();
   await initSaveLocation();
-
+  // 从素材库「复用参数到创作页」进入时先回填表单（失败只提示，不阻塞后续恢复）
+  await initLibraryReuseFromQuery().catch(() => {});
+  // 刷新后恢复上次未结束的任务：不阻塞首屏挂载，结果/占位卡随后出现
+  initTaskCenter().catch(() => {});
 }

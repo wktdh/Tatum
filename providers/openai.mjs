@@ -8,13 +8,14 @@ import {
   nearestOpenAISize,
 } from '../lib/media.mjs';
 import { getSetting, isUsableKey, getImageQuality } from '../lib/settings.mjs';
-import { prepareReferenceEdit, restoreReferenceEdit } from '../lib/image-edit.mjs';
+import { prepareReferenceEdit, restoreReferenceEdit, removeBackgroundItem } from '../lib/image-edit.mjs';
+import { prepareInpaintEdit, restoreInpaintResult } from '../lib/inpaint.mjs';
 
 export const id = 'openai';
 export const label = 'OpenAI 兼容图像接口';
 export const short = 'OpenAI 兼容图片';
 export const defaultBaseUrl = 'https://api.openai.com/v1';
-export const supports = { image: true, video: false, imageEdit: true, seed: false };
+export const supports = { image: true, video: false, imageEdit: true, inpaint: true, seed: false };
 export const maxRefImages = 10; // 界面统一上限 10 张参考图（gpt-image 系列多图编辑上限更高）
 
 const BASE = () => getSetting('OPENAI_BASE_URL') || 'https://api.openai.com/v1';
@@ -60,36 +61,45 @@ function toItems(data, size) {
   return items;
 }
 
-async function requestOnce(prompt, size, refImages, { edit, quality, n = 1 }) {
-  if (refImages.length) {
-    // 图生图 / 图像编辑走 multipart
-    const form = new FormData();
-    form.append('model', MODEL());
-    form.append('prompt', prompt);
-    form.append('size', size);
-    form.append('n', String(n));
-    if (quality) form.append('quality', quality);
-    if (edit?.mask) form.append('mask', new Blob([edit.mask], { type: 'image/png' }), 'reference-mask.png');
-    refImages.forEach((dataUrl, index) => {
-      const blob = edit && index === 0
-        ? new Blob([edit.image], { type: 'image/png' })
-        : dataUrlToBlob(dataUrl);
-      form.append('image[]', blob, `reference-${index}.png`);
-    });
-    const res = await fetch(`${BASE()}/images/edits`, {
+async function requestOnce(prompt, size, refImages, { edit, quality, transparentBackground = false, n = 1 }) {
+  try {
+    if (refImages.length) {
+      // 图生图 / 图像编辑走 multipart
+      const form = new FormData();
+      form.append('model', MODEL());
+      form.append('prompt', prompt);
+      form.append('size', size);
+      form.append('n', String(n));
+      if (quality) form.append('quality', quality);
+      if (transparentBackground) form.append('background', 'transparent');
+      if (edit?.mask) form.append('mask', new Blob([edit.mask], { type: 'image/png' }), 'reference-mask.png');
+      refImages.forEach((dataUrl, index) => {
+        const blob = edit && index === 0
+          ? new Blob([edit.image], { type: 'image/png' })
+          : dataUrlToBlob(dataUrl);
+        form.append('image[]', blob, `reference-${index}.png`);
+      });
+      const res = await fetch(`${BASE()}/images/edits`, {
+        method: 'POST',
+        headers: authHeader(),
+        body: form,
+      });
+      return toItems(await parse(res, 'OpenAI'), size);
+    }
+
+    const res = await fetch(`${BASE()}/images/generations`, {
       method: 'POST',
-      headers: authHeader(),
-      body: form,
+      headers: { 'Content-Type': 'application/json', ...authHeader() },
+      body: JSON.stringify({ model: MODEL(), prompt, size, n, quality, ...(transparentBackground ? { background: 'transparent' } : {}) }),
     });
     return toItems(await parse(res, 'OpenAI'), size);
+  } catch (error) {
+    // 某些 OpenAI 兼容中转站不识别 background 参数，自动回退到本地 alpha 后处理。
+    if (transparentBackground && /background|transparent|unknown|unsupported|invalid.*param/i.test(error?.message || '')) {
+      return requestOnce(prompt, size, refImages, { edit, quality, transparentBackground: false, n });
+    }
+    throw error;
   }
-
-  const res = await fetch(`${BASE()}/images/generations`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...authHeader() },
-    body: JSON.stringify({ model: MODEL(), prompt, size, n, quality }),
-  });
-  return toItems(await parse(res, 'OpenAI'), size);
 }
 
 export async function images(params, onProgress = () => {}) {
@@ -101,20 +111,41 @@ export async function images(params, onProgress = () => {}) {
     refImages = [],
     sourceSize = null,
     preserveSource = false,
+    transparentBackground = false,
+    op = '',
+    mask = '',
+    feather = 8,
+    preserveOutside = true,
+    quality: requestedQuality = '',
   } = params;
   if (!prompt.trim()) throw new Error('提示词不能为空');
   if (!MODEL()) throw new Error('请先在设置中填写图像模型 ID');
 
-  const n = Math.max(1, Math.min(10, Number(count) || 1));
+  const inpaint = op === 'inpaint';
+  const n = Math.max(1, Math.min(inpaint ? 4 : 10, Number(count) || 1));
+  const refs = refImages.slice(0, inpaint ? 1 : 10);
   // gpt-image-1 只有 1024²/1536×1024/1024×1536 三档，原图尺寸只能取最接近的一档
-  const size = sourceSize ? nearestOpenAISize(sourceSize) : ratioSize(ratio, RATIOS_OPENAI);
-  const refs = refImages.slice(0, 10);
-  // 已配置质量时透传；现有 GPT 图片模型延续高质量，其他旧配置按原接口默认值运行。
-  const useQuality = Boolean(getSetting('OPENAI_IMAGE_QUALITY')) || MODEL().startsWith('gpt-image-');
-  const quality = useQuality ? getImageQuality() : undefined;
-  const edit = preserveSource && refs.length === 1
-    ? await prepareReferenceEdit(refs[0], size, sourceSize)
-    : null;
+  let size;
+  let edit = null;
+  let restoreEdit = null;
+  if (inpaint) {
+    if (!refs.length) throw new Error('局部重绘需要一张底图');
+    onProgress('正在准备蒙版', 4);
+    edit = await prepareInpaintEdit({ imageDataUrl: refs[0], maskDataUrl: mask });
+    // 工作画布尺寸即 /images/edits 支持的档位
+    size = `${edit.canvasWidth}x${edit.canvasHeight}`;
+    restoreEdit = (item) =>
+      restoreInpaintResult(item, edit, { feather, preserveOutside });
+  } else {
+    size = sourceSize ? nearestOpenAISize(sourceSize) : ratioSize(ratio, RATIOS_OPENAI);
+    if (preserveSource && refs.length === 1) {
+      edit = await prepareReferenceEdit(refs[0], size, sourceSize, { transparentBackground });
+      restoreEdit = (item) => restoreReferenceEdit(item, edit);
+    }
+  }
+  // 已配置质量时透传；模板可显式指定本次质量，否则沿用全局设置。
+  const useQuality = Boolean(requestedQuality) || Boolean(getSetting('OPENAI_IMAGE_QUALITY')) || MODEL().startsWith('gpt-image-');
+  const quality = useQuality ? requestedQuality || getImageQuality() : undefined;
   const requestPrompt = [prompt, negativePrompt.trim() ? '负向提示词 / Avoid: ' + negativePrompt.trim() : '', edit?.prompt]
     .filter(Boolean).join('\n\n');
 
@@ -130,7 +161,7 @@ export async function images(params, onProgress = () => {}) {
     while (cursor < n) {
       const index = cursor++;
       try {
-        const items = await requestOnce(requestPrompt, size, refs, { edit, quality });
+        const items = await requestOnce(requestPrompt, size, refs, { edit, quality, transparentBackground });
         out[index] = items[0] || null;
         if (!out[index]) throw new Error('OpenAI 未返回图片数据');
       } catch (err) {
@@ -162,7 +193,8 @@ export async function images(params, onProgress = () => {}) {
     }
   }
 
-  const results = edit ? await Promise.all(items.map(item => restoreReferenceEdit(item, edit))) : items;
+  let results = restoreEdit ? await Promise.all(items.map((item) => restoreEdit(item))) : items;
+  if (transparentBackground && !restoreEdit) results = await Promise.all(results.map(removeBackgroundItem));
   onProgress('完成', 100);
   return results;
 }

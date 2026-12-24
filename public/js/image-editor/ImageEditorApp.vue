@@ -1,6 +1,7 @@
 <script setup>
 import {
   computed,
+  nextTick,
   onBeforeUnmount,
   onMounted,
   reactive,
@@ -12,12 +13,21 @@ import AdjustmentsPanel from "./components/AdjustmentsPanel.vue";
 import MarkupPanel from "./components/MarkupPanel.vue";
 import ExportPanel from "./components/ExportPanel.vue";
 import RepairPanel from "./components/RepairPanel.vue";
+import InpaintPanel from "./components/InpaintPanel.vue";
+import LibraryPicker from "../shared/LibraryPicker.vue";
+import { libraryItemToFile, uploadLibraryFile } from "../library-api.js";
+import { libraryParamsFromInpaint } from "../library-params.js";
+import AuthUserButton from '../auth/AuthUserButton.vue';
+import { createTask, pollTask } from "../api.js";
 import { processPixels } from "./core/pixels.js";
 import { applyRetouch, sourcePoint } from "./core/retouch.js";
+import { createInpaintMask } from "./core/inpaint-mask.js";
 
 const fileInput = ref(null),
   preview = ref(null),
-  stage = ref(null);
+  stage = ref(null),
+  maskOverlay = ref(null);
+const libraryOpen = ref(false);
 const file = ref(null),
   bitmap = ref(null),
   fileName = ref(""),
@@ -51,6 +61,35 @@ const repairMode = ref("brush"),
   fillSelection = ref(null);
 const pickingSample = ref(false),
   repairHover = ref(null);
+const inpaintMode = ref("brush"),
+  inpaintBrushSize = ref(80),
+  inpaintPrompt = ref(""),
+  inpaintCount = ref(1),
+  inpaintFeather = ref(8),
+  inpaintPreserveOutside = ref(true),
+  inpaintStrokes = ref(0),
+  inpaintHasMask = ref(false),
+  inpaintBusy = ref(false),
+  inpaintStage = ref(""),
+  inpaintProgress = ref(0),
+  inpaintVariants = ref([]),
+  inpaintSelected = ref(0),
+  inpaintError = ref(""),
+  inpaintHover = ref(null);
+let inpaintMask = null;
+let inpaintDragging = false;
+let inpaintTaskToken = 0;
+const inpaintCursorStyle = computed(() => {
+  if (!inpaintHover.value || !stage.value) return {};
+  const width = (inpaintBrushSize.value / Math.max(1, state.canvasWidth)) * 100;
+  const height = (inpaintBrushSize.value / Math.max(1, state.canvasHeight)) * 100;
+  return {
+    left: `${inpaintHover.value.x * 100}%`,
+    top: `${inpaintHover.value.y * 100}%`,
+    width: `${width}%`,
+    height: `${height}%`,
+  };
+});
 const brushCursorStyle = computed(() => {
   if (!repairHover.value || !stage.value) return {};
   const width = (brushSize.value / Math.max(1, state.canvasWidth)) * 100;
@@ -67,6 +106,7 @@ const tabs = [
   ["crop", "裁剪与画布"],
   ["adjust", "调色"],
   ["repair", "修复填补"],
+  ["inpaint", "AI 重绘"],
   ["markup", "文字标注"],
   ["export", "导出"],
 ];
@@ -146,14 +186,40 @@ function cloneState() {
     }),
   );
 }
+function captureEntry() {
+  return { state: cloneState(), bitmap: bitmap.value };
+}
+function bitmapInStacks(target) {
+  return (
+    history.some((entry) => entry.bitmap === target) ||
+    future.some((entry) => entry.bitmap === target)
+  );
+}
+function releaseBitmap(target) {
+  if (!target || target === bitmap.value || bitmapInStacks(target)) return;
+  target.close?.();
+}
+function disposeHistory() {
+  const stale = new Set();
+  for (const entry of [...history, ...future]) {
+    if (entry.bitmap && entry.bitmap !== bitmap.value) stale.add(entry.bitmap);
+  }
+  history.length = 0;
+  future.length = 0;
+  for (const staleBitmap of stale) staleBitmap.close?.();
+  historyVersion.value++;
+}
 function snapshot() {
   if (!bitmap.value) return;
-  history.push(cloneState());
-  if (history.length > 40) history.shift();
+  history.push(captureEntry());
+  if (history.length > 40) releaseBitmap(history.shift().bitmap);
   future.length = 0;
   historyVersion.value++;
 }
-function restore(saved) {
+function restore(entry) {
+  const saved = entry.state;
+  const swapped = Boolean(entry.bitmap && entry.bitmap !== bitmap.value);
+  if (swapped) bitmap.value = entry.bitmap;
   Object.assign(state, saved);
   state.adjustments = { ...baseAdjustment(), ...saved.adjustments };
   state.crop = { ...saved.crop };
@@ -165,16 +231,18 @@ function restore(saved) {
   canvasWidthDraft.value = state.canvasWidth;
   canvasHeightDraft.value = state.canvasHeight;
   historyVersion.value++;
+  if (swapped) resetInpaintMask({ noticeMessage: true });
   scheduleDraw();
 }
 function undo() {
   if (!history.length) return;
-  future.push(cloneState());
+  future.push(captureEntry());
   restore(history.pop());
 }
 function redo() {
   if (!future.length) return;
-  history.push(cloneState());
+  history.push(captureEntry());
+  if (history.length > 40) releaseBitmap(history.shift().bitmap);
   restore(future.pop());
 }
 function applyUpdate(key, value) {
@@ -369,8 +437,10 @@ async function importFile(input) {
       loaded.close();
       throw new Error("图片超过 2400 万像素，请先缩小后导入");
     }
-    bitmap.value?.close?.();
+    const previous = bitmap.value;
+    disposeHistory();
     bitmap.value = loaded;
+    previous?.close?.();
     file.value = next;
     fileName.value = next.name;
     error.value = "";
@@ -396,14 +466,25 @@ async function importFile(input) {
     samplePoint.value = null;
     fillSelection.value = null;
     selectedAnnotation.value = -1;
-    history.length = 0;
-    future.length = 0;
-    historyVersion.value++;
+    discardInpaintTask();
+    inpaintHover.value = null;
+    resetInpaintMask();
     scheduleDraw();
   } catch (e) {
     error.value = e.message || "无法读取图片";
   }
   if (input?.target) input.target.value = "";
+}
+async function onLibraryPick(items) {
+  libraryOpen.value = false;
+  const item = Array.isArray(items) ? items[0] : null;
+  if (!item) return;
+  try {
+    const picked = await libraryItemToFile(item);
+    await importFile(picked);
+  } catch (e) {
+    error.value = e.message || "读取素材失败";
+  }
 }
 function onDrop(event) {
   draggingFile.value = false;
@@ -792,18 +873,21 @@ function onStagePointerDown(event) {
   if (panMode.value) panStart(event);
   else if (activeTool.value === "crop") cropStart(event);
   else if (activeTool.value === "repair") repairPointerDown(event);
+  else if (activeTool.value === "inpaint") inpaintPointerDown(event);
   else startAnnotationDrag(event);
 }
 function onStagePointerMove(event) {
   if (panMode.value) panMove(event);
   else if (activeTool.value === "crop") cropMove(event);
   else if (activeTool.value === "repair") repairPointerMove(event);
+  else if (activeTool.value === "inpaint") inpaintPointerMove(event);
   else moveAnnotation(event);
 }
 function onStagePointerUp() {
   if (panMode.value) panEnd();
   else if (activeTool.value === "crop") cropEnd();
   else if (activeTool.value === "repair") repairPointerUp();
+  else if (activeTool.value === "inpaint") inpaintPointerUp();
   else endAnnotationDrag();
 }
 function cancelStagePointer() {
@@ -811,6 +895,7 @@ function cancelStagePointer() {
   draggingAnnotation.value = null;
   panEnd();
   repairPointerUp(true);
+  inpaintPointerUp();
 }
 function drawCropOverlay() {
   return {
@@ -829,29 +914,356 @@ function drawFillOverlay() {
     height: `${box.h * 100}%`,
   };
 }
+/* ---------- AI 局部重绘（蒙版 + 生成任务） ---------- */
+function discardInpaintTask() {
+  inpaintTaskToken++;
+  inpaintBusy.value = false;
+  inpaintStage.value = "";
+  inpaintProgress.value = 0;
+}
+function drawInpaintOverlay() {
+  const canvas = maskOverlay.value;
+  if (!canvas || !inpaintMask) return;
+  inpaintMask.renderOverlay(canvas);
+}
+function syncInpaintState() {
+  inpaintStrokes.value = inpaintMask ? inpaintMask.strokeCount : 0;
+  inpaintHasMask.value = Boolean(inpaintMask && inpaintMask.hasContent());
+  drawInpaintOverlay();
+}
+function clearInpaintResults() {
+  inpaintVariants.value = [];
+  inpaintSelected.value = 0;
+}
+function ensureInpaintMask() {
+  const w = Math.max(1, Math.round(state.canvasWidth || 0));
+  const h = Math.max(1, Math.round(state.canvasHeight || 0));
+  if (!bitmap.value || !w || !h) return null;
+  if (!inpaintMask) {
+    inpaintMask = createInpaintMask(w, h);
+  } else if (inpaintMask.width !== w || inpaintMask.height !== h) {
+    inpaintMask.resize(w, h);
+    inpaintStrokes.value = 0;
+    inpaintHasMask.value = false;
+    clearInpaintResults();
+  }
+  return inpaintMask;
+}
+function resetInpaintMask({ noticeMessage = false } = {}) {
+  const had = inpaintHasMask.value || inpaintVariants.value.length > 0;
+  const w = Math.max(1, Math.round(state.canvasWidth || 0));
+  const h = Math.max(1, Math.round(state.canvasHeight || 0));
+  if (!bitmap.value || !w || !h) {
+    inpaintMask = null;
+  } else if (inpaintMask) {
+    inpaintMask.resize(w, h);
+  } else {
+    inpaintMask = createInpaintMask(w, h);
+  }
+  if (inpaintBusy.value) discardInpaintTask();
+  inpaintStrokes.value = 0;
+  inpaintHasMask.value = false;
+  inpaintDragging = false;
+  inpaintError.value = "";
+  clearInpaintResults();
+  if (noticeMessage && had) notice.value = "画布已变化，已清空局部重绘选区";
+  drawInpaintOverlay();
+}
+function inpaintPointerDown(event) {
+  if (
+    !bitmap.value ||
+    activeTool.value !== "inpaint" ||
+    event.button !== 0 ||
+    inpaintBusy.value
+  )
+    return;
+  event.preventDefault();
+  const mask = ensureInpaintMask();
+  if (!mask) return;
+  const point = stagePoint(event);
+  inpaintDragging = true;
+  inpaintError.value = "";
+  clearInpaintResults();
+  mask.beginStroke({
+    x: point.x * state.canvasWidth,
+    y: point.y * state.canvasHeight,
+    size: inpaintBrushSize.value,
+    erase: inpaintMode.value === "erase",
+  });
+  inpaintHover.value = point;
+  inpaintStrokes.value = mask.strokeCount;
+  if (inpaintMode.value !== "erase") inpaintHasMask.value = true;
+  drawInpaintOverlay();
+  stage.value?.setPointerCapture?.(event.pointerId);
+}
+function inpaintPointerMove(event) {
+  const point = stagePoint(event);
+  inpaintHover.value = point;
+  if (!inpaintDragging || !inpaintMask) return;
+  inpaintMask.extendStroke({
+    x: point.x * state.canvasWidth,
+    y: point.y * state.canvasHeight,
+  });
+  drawInpaintOverlay();
+}
+function inpaintPointerUp() {
+  if (!inpaintDragging) return;
+  inpaintDragging = false;
+  if (inpaintMask) {
+    inpaintMask.endStroke();
+    inpaintStrokes.value = inpaintMask.strokeCount;
+    inpaintHasMask.value = inpaintMask.hasContent();
+  }
+  drawInpaintOverlay();
+}
+function undoInpaintStroke() {
+  if (!inpaintMask || inpaintBusy.value || !inpaintMask.undoStroke()) return;
+  inpaintError.value = "";
+  clearInpaintResults();
+  syncInpaintState();
+}
+function clearInpaintMask() {
+  if (!inpaintMask || inpaintBusy.value || !inpaintMask.strokeCount) return;
+  inpaintMask.clear();
+  inpaintError.value = "";
+  clearInpaintResults();
+  syncInpaintState();
+}
+function onStagePointerLeave() {
+  repairHover.value = null;
+  inpaintHover.value = null;
+}
+function createFlattenedDataURL(mime = "image/png") {
+  return new Promise((resolve, reject) => {
+    if (!bitmap.value) {
+      reject(new Error("请先导入图片"));
+      return;
+    }
+    const canvas = document.createElement("canvas");
+    if (!render(canvas, false)) {
+      reject(new Error(error.value || "图片合成失败"));
+      return;
+    }
+    try {
+      resolve({
+        dataUrl: canvas.toDataURL(mime),
+        width: canvas.width,
+        height: canvas.height,
+      });
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
+async function submitInpaint() {
+  if (inpaintBusy.value || !bitmap.value) return;
+  const prompt = inpaintPrompt.value.trim();
+  if (!prompt) {
+    inpaintError.value = "请填写修改描述";
+    return;
+  }
+  const mask = ensureInpaintMask();
+  if (!mask || !mask.hasContent()) {
+    inpaintError.value = "请先涂抹需要重绘的区域";
+    return;
+  }
+  inpaintError.value = "";
+  clearInpaintResults();
+  const token = ++inpaintTaskToken;
+  inpaintBusy.value = true;
+  inpaintStage.value = "正在准备画布";
+  inpaintProgress.value = 0;
+  try {
+    const flat = await createFlattenedDataURL("image/png");
+    if (token !== inpaintTaskToken) return;
+    if (mask.width !== flat.width || mask.height !== flat.height) {
+      throw new Error("画布尺寸已变化，请重新涂抹选区后再试");
+    }
+    const maskDataUrl = mask.toDataURL();
+    const { taskId } = await createTask("image2image", {
+      prompt,
+      negativePrompt: "",
+      style: "none",
+      skill: "",
+      op: "inpaint",
+      refImages: [flat.dataUrl],
+      mask: maskDataUrl,
+      ratio: "source",
+      strength: 0.85,
+      count: inpaintCount.value,
+      feather: inpaintFeather.value,
+      preserveOutside: inpaintPreserveOutside.value,
+    });
+    if (token !== inpaintTaskToken) return;
+    inpaintStage.value = "正在重绘";
+    const info = await pollTask(taskId, (tick) => {
+      if (token !== inpaintTaskToken) return;
+      inpaintStage.value = tick.stage || "正在重绘";
+      inpaintProgress.value = Math.max(
+        0,
+        Math.min(100, Number(tick.progress) || 0),
+      );
+    });
+    if (token !== inpaintTaskToken) return;
+    if (info.status !== "succeeded") {
+      throw new Error(info.error || "局部重绘失败");
+    }
+    const items = Array.isArray(info.items)
+      ? info.items.filter((item) => item && item.dataUrl)
+      : [];
+    if (!items.length) throw new Error("未返回重绘结果");
+    inpaintVariants.value = items;
+    inpaintSelected.value = 0;
+    inpaintProgress.value = 100;
+    inpaintStage.value = "重绘完成";
+    notice.value = `局部重绘完成，共 ${items.length} 张`;
+  } catch (err) {
+    if (token !== inpaintTaskToken) return;
+    inpaintError.value = err?.message || "局部重绘失败";
+  } finally {
+    if (token === inpaintTaskToken) inpaintBusy.value = false;
+  }
+}
+const inpaintSaving = ref(false);
+async function saveInpaintVariantToLibrary() {
+  if (inpaintSaving.value || inpaintBusy.value) return;
+  const index = inpaintVariants.value[inpaintSelected.value] ? inpaintSelected.value : 0;
+  const variant = inpaintVariants.value[index];
+  if (!variant?.dataUrl) {
+    inpaintError.value = "请先选择一张重绘结果";
+    return;
+  }
+  inpaintSaving.value = true;
+  try {
+    const response = await fetch(variant.dataUrl);
+    if (!response.ok) throw new Error("重绘结果读取失败");
+    const blob = await response.blob();
+    const base = (fileName.value || "image").replace(/\.[^.]+$/, "") || "image";
+    const file = new File([blob], `${base}-inpaint-${index + 1}.png`, {
+      type: blob.type || "image/png",
+    });
+    const item = await uploadLibraryFile(file, undefined, libraryParamsFromInpaint({
+      prompt: inpaintPrompt.value,
+      count: inpaintCount.value,
+      feather: inpaintFeather.value,
+      preserveOutside: inpaintPreserveOutside.value,
+    }));
+    notice.value = `已存入素材库：${item?.name || file.name}`;
+  } catch (err) {
+    inpaintError.value = err?.message || "存入素材库失败";
+  } finally {
+    inpaintSaving.value = false;
+  }
+}
+const inpaintApplying = ref(false);
+async function applyInpaintVariant() {
+  if (inpaintApplying.value || inpaintBusy.value || !bitmap.value) return;
+  const variant = inpaintVariants.value[inpaintSelected.value] || inpaintVariants.value[0];
+  if (!variant?.dataUrl) {
+    inpaintError.value = "请先选择一张重绘结果";
+    return;
+  }
+  inpaintApplying.value = true;
+  const baseBitmap = bitmap.value;
+  try {
+    const response = await fetch(variant.dataUrl);
+    if (!response.ok) throw new Error("重绘结果读取失败");
+    const next = await createImageBitmap(await response.blob());
+    if (next.width * next.height > 24000000) {
+      next.close();
+      throw new Error("重绘结果超过 2400 万像素，无法应用");
+    }
+    if (bitmap.value !== baseBitmap) {
+      next.close();
+      throw new Error("底图已变化，请重新选择重绘结果");
+    }
+    snapshot();
+    bitmap.value = next;
+    state.rotate = 0;
+    state.flipX = false;
+    state.flipY = false;
+    state.width = next.width;
+    state.height = next.height;
+    state.canvasWidth = next.width;
+    state.canvasHeight = next.height;
+    imageWidthDraft.value = next.width;
+    imageHeightDraft.value = next.height;
+    canvasWidthDraft.value = next.width;
+    canvasHeightDraft.value = next.height;
+    state.crop = { x: 0, y: 0, w: 1, h: 1 };
+    Object.assign(cropBox, state.crop);
+    state.ratio = "free";
+    state.background = "#ffffff";
+    state.adjustments = baseAdjustment();
+    state.annotations = [];
+    state.retouch = [];
+    samplePoint.value = null;
+    fillSelection.value = null;
+    selectedAnnotation.value = -1;
+    inpaintHover.value = null;
+    resetInpaintMask();
+    notice.value = "重绘结果已应用到画布，可撤销";
+    scheduleDraw();
+  } catch (err) {
+    inpaintError.value = err?.message || "应用重绘结果失败";
+  } finally {
+    inpaintApplying.value = false;
+  }
+}
+function createOutputBlob() {
+  return new Promise((resolve, reject) => {
+    if (!bitmap.value) {
+      reject(new Error("请先导入图片"));
+      return;
+    }
+    const format = state.output.format,
+      mime = format === "jpeg" ? "image/jpeg" : `image/${format}`,
+      canvas = document.createElement("canvas");
+    if (!render(canvas, false)) {
+      reject(new Error("图片导出失败"));
+      return;
+    }
+    canvas.toBlob(
+      (blob) => {
+        if (!blob) reject(new Error("图片导出失败"));
+        else resolve({ blob, mime, ext: format === "jpeg" ? "jpg" : format });
+      },
+      mime,
+      format === "png" ? undefined : state.output.quality,
+    );
+  });
+}
 function download() {
   if (!bitmap.value) return;
-  const format = state.output.format,
-    mime = format === "jpeg" ? "image/jpeg" : `image/${format}`,
-    canvas = document.createElement("canvas");
-  if (!render(canvas, false)) return;
-  canvas.toBlob(
-    (blob) => {
-      if (!blob) {
-        error.value = "图片导出失败";
-        return;
-      }
+  createOutputBlob()
+    .then(({ blob, ext }) => {
       const url = URL.createObjectURL(blob),
         a = document.createElement("a");
       a.href = url;
-      a.download = `${fileName.value.replace(/\.[^.]+$/, "")}-edited.${format === "jpeg" ? "jpg" : format}`;
+      a.download = `${fileName.value.replace(/\.[^.]+$/, "")}-edited.${ext}`;
       a.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
       notice.value = "图片已导出，原文件保持不变";
-    },
-    mime,
-    format === "png" ? undefined : state.output.quality,
-  );
+    })
+    .catch((err) => {
+      error.value = err?.message || "图片导出失败";
+    });
+}
+const savingLibrary = ref(false);
+async function saveToLibrary() {
+  if (savingLibrary.value || !bitmap.value) return;
+  savingLibrary.value = true;
+  try {
+    const { blob, mime, ext } = await createOutputBlob();
+    const base = fileName.value.replace(/\.[^.]+$/, "") || "image";
+    const file = new File([blob], `${base}-edited.${ext}`, { type: mime });
+    const item = await uploadLibraryFile(file);
+    notice.value = `已存入素材库：${item?.name || file.name}`;
+  } catch (err) {
+    error.value = err?.message || "存入素材库失败";
+  } finally {
+    savingLibrary.value = false;
+  }
 }
 watch(
   () => [
@@ -867,13 +1279,22 @@ watch(
   () => {
     samplePoint.value = null;
     fillSelection.value = null;
+    if (!bitmap.value) return;
+    resetInpaintMask({ noticeMessage: true });
   },
 );
 watch([activeTool, repairMode], () => {
   repairPointerUp(true);
   fillSelection.value = null;
   repairHover.value = null;
+  inpaintHover.value = null;
   pickingSample.value = false;
+  if (activeTool.value !== "inpaint") return;
+  nextTick(() => {
+    if (activeTool.value !== "inpaint" || !bitmap.value) return;
+    ensureInpaintMask();
+    drawInpaintOverlay();
+  });
 });
 function keydown(e) {
   if (
@@ -915,6 +1336,8 @@ onBeforeUnmount(() => {
   window.removeEventListener("keydown", keydown);
   cancelAnimationFrame(drawFrame);
   clearTimeout(toastTimer);
+  inpaintTaskToken++;
+  disposeHistory();
   bitmap.value?.close?.();
 });
 </script>
@@ -929,11 +1352,21 @@ onBeforeUnmount(() => {
       </div></a
     >
     <div class="ie-topbar-tools">
+      <AuthUserButton />
       <input ref="fileInput" type="file" hidden accept="image/*" @change="importFile" />
       <button class="ie-button" :disabled="!canUndo" @click="undo">↶ 撤销</button>
       <button class="ie-button" :disabled="!canRedo" @click="redo">↷ 重做</button>
+      <button class="ie-button" title="从素材库选择已入库的图片" @click="libraryOpen = true">素材库</button>
       <button class="ie-button ie-primary" @click="fileInput.click()">＋ 导入图片</button>
       <button class="ie-button ie-primary" :disabled="!hasChanges" @click="download">导出图片</button>
+      <button
+        class="ie-button"
+        :disabled="!hasChanges || savingLibrary"
+        title="把当前编辑结果复制一份到素材库"
+        @click="saveToLibrary"
+      >
+        {{ savingLibrary ? "正在存入…" : "存入素材库" }}
+      </button>
     </div>
   </header>
   <main class="ie-shell" @dragover.prevent="onDragOver" @drop.prevent="onDrop">
@@ -950,16 +1383,22 @@ onBeforeUnmount(() => {
             v-if="bitmap"
             ref="stage"
             class="ie-stage"
-            :class="{ 'ie-repair-cursor': activeTool === 'repair', 'ie-pan-cursor': panMode }"
+            :class="{ 'ie-repair-cursor': activeTool === 'repair', 'ie-inpaint-cursor': activeTool === 'inpaint' && !panMode, 'ie-pan-cursor': panMode }"
             :style="stageViewStyle"
             @pointerdown="onStagePointerDown"
             @pointermove="onStagePointerMove"
             @pointerup="onStagePointerUp"
             @pointercancel="cancelStagePointer"
             @lostpointercapture="cancelStagePointer"
-            @pointerleave="repairHover = null"
+            @pointerleave="onStagePointerLeave"
           >
             <canvas ref="preview" />
+            <canvas
+              v-if="activeTool === 'inpaint'"
+              ref="maskOverlay"
+              class="ie-mask-overlay"
+              aria-hidden="true"
+            />
             <div
               v-if="activeTool === 'crop'"
               class="ie-crop-overlay"
@@ -1002,6 +1441,17 @@ onBeforeUnmount(() => {
               "
               class="ie-brush-cursor"
               :style="brushCursorStyle"
+            />
+            <span
+              v-if="
+                activeTool === 'inpaint' &&
+                inpaintHover &&
+                !panMode &&
+                !inpaintBusy
+              "
+              class="ie-mask-cursor"
+              :class="{ 'is-erase': inpaintMode === 'erase' }"
+              :style="inpaintCursorStyle"
             />
           </div>
           <button v-else class="ie-empty" @click="fileInput.click()">
@@ -1122,6 +1572,32 @@ onBeforeUnmount(() => {
             @apply-fill="applySampleFill"
             @clear="clearRetouch"
           />
+          <InpaintPanel
+            v-if="activeTool === 'inpaint'"
+            v-model:mode="inpaintMode"
+            v-model:brush-size="inpaintBrushSize"
+            v-model:prompt="inpaintPrompt"
+            v-model:count="inpaintCount"
+            v-model:feather="inpaintFeather"
+            v-model:preserve-outside="inpaintPreserveOutside"
+            :disabled="!bitmap"
+            :has-mask="inpaintHasMask"
+            :can-undo="inpaintStrokes > 0"
+            :busy="inpaintBusy"
+            :stage="inpaintStage"
+            :progress="inpaintProgress"
+            :variants="inpaintVariants"
+            :selected="inpaintSelected"
+            :applying="inpaintApplying"
+            :saving="inpaintSaving"
+            :error="inpaintError"
+            @undo-stroke="undoInpaintStroke"
+            @clear-mask="clearInpaintMask"
+            @submit="submitInpaint"
+            @select-variant="inpaintSelected = $event"
+            @apply="applyInpaintVariant"
+            @save-library="saveInpaintVariantToLibrary"
+          />
           <MarkupPanel
             v-if="activeTool === 'markup'"
             :model-value="state.annotations"
@@ -1134,5 +1610,14 @@ onBeforeUnmount(() => {
       </aside>
     </div>
   </main>
+  <LibraryPicker
+    v-if="libraryOpen"
+    kind="image"
+    :multiple="false"
+    :max="1"
+    title="从素材库选择图片"
+    @close="libraryOpen = false"
+    @confirm="onLibraryPick"
+  />
 </template>
 

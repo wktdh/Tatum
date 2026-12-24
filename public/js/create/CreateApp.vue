@@ -6,11 +6,13 @@ import ParamPanel from './components/ParamPanel.vue';
 import ResultArea from './components/ResultArea.vue';
 import HistoryRail from './components/HistoryRail.vue';
 import LightboxModal from './components/LightboxModal.vue';
+import TaskCenterModal from './components/TaskCenterModal.vue';
 import SettingsModal from './components/SettingsModal.vue';
 import RefineModal from './components/RefineModal.vue';
 import SaveSkillModal from './components/SaveSkillModal.vue';
 import DeleteSkillModal from './components/DeleteSkillModal.vue';
 import ToastBar from './components/ToastBar.vue';
+import AuthUserButton from '../auth/AuthUserButton.vue';
 import {
   state,
   selectMode,
@@ -21,6 +23,9 @@ import {
   generateLabel,
   modeDisabled,
   openSettings,
+  openTaskCenter,
+  closeTaskCenter,
+  disposeTaskCenter,
   closeLightbox,
   closeSettings,
   closeRefine,
@@ -105,6 +110,10 @@ function onKeydown(e) {
     return;
   }
   if (e.key === 'Escape') {
+    if (state.taskCenter.open) {
+      closeTaskCenter();
+      return;
+    }
     if (state.refine.open) {
       closeRefine();
       return;
@@ -133,6 +142,7 @@ function onKeydown(e) {
 watchEffect(() => {
   document.body.style.overflow =
     state.settings.open ||
+    state.taskCenter.open ||
     state.lightbox.open ||
     state.refine.open ||
     state.skillSave.open ||
@@ -142,7 +152,10 @@ watchEffect(() => {
 });
 
 onMounted(() => document.addEventListener('keydown', onKeydown));
-onBeforeUnmount(() => document.removeEventListener('keydown', onKeydown));
+onBeforeUnmount(() => {
+  document.removeEventListener('keydown', onKeydown);
+  disposeTaskCenter();
+});
 </script>
 
 <template>
@@ -155,14 +168,28 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKeydown));
       </div>
     </div>
     <div class="topbar-right">
+      <a class="ghost-btn" href="/templates" title="作图模板：把提示词、字段与默认参数保存为可复用模板">作图模板</a>
+      <a class="ghost-btn" href="/library" title="素材库：复用已上传的图片与视频">素材库</a>
       <a class="ghost-btn" href="/video" title="裁剪、拼接、配乐与文字">视频编辑</a>
       <a class="ghost-btn" href="/image" title="直接编辑本地图片">图片编辑</a>
+      <AuthUserButton />
       <span class="provider-badge" :class="badge.cls" :title="badge.title">
         <span class="dot"></span><span>{{ badge.text }}</span>
       </span>
       <a class="icon-btn" href="/batch" title="批量处理文件夹（多张并发、断点续跑）" aria-label="批量处理">
         <svg class="ic"><use href="#i-stack" /></svg>
       </a>
+      <button
+        type="button"
+        class="icon-btn task-btn"
+        :class="{ 'has-active': Boolean(state.taskCenter.activeTaskId) }"
+        title="最近任务（保留 24 小时，刷新后可继续查看并载入结果）"
+        aria-label="最近任务"
+        @click="openTaskCenter"
+      >
+        <svg class="ic"><use href="#i-history" /></svg>
+        <span v-if="state.taskCenter.activeTaskId" class="task-dot" aria-hidden="true"></span>
+      </button>
       <button class="icon-btn" title="设置（模型与保存位置）" aria-label="设置" @click="openSettings">
         <svg class="ic"><use href="#i-gear" /></svg>
       </button>
@@ -236,6 +263,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKeydown));
   </main>
 
   <LightboxModal />
+  <TaskCenterModal />
   <SettingsModal />
   <RefineModal />
   <SaveSkillModal />

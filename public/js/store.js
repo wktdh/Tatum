@@ -1,4 +1,5 @@
 // 本地持久化：IndexedDB 存作品（Blob），不上传任何服务器
+import { currentUserId } from './auth.js';
 
 // 库名沿用旧名 vision-studio：程序已更名 Tatum，但改库名会让已有历史记录读不到
 const DB_NAME = 'vision-studio';
@@ -42,16 +43,20 @@ async function withKv(mode, fn) {
 }
 
 /** 读偏好项（如保存文件夹句柄） */
+function scopedKey(key) {
+  return `user:${currentUserId()}:${key}`;
+}
+
 export function getPref(key) {
-  return withKv('readonly', (kv) => kv.get(key));
+  return withKv('readonly', (kv) => kv.get(scopedKey(key)));
 }
 
 export function setPref(key, value) {
-  return withKv('readwrite', (kv) => kv.put(value, key));
+  return withKv('readwrite', (kv) => kv.put(value, scopedKey(key)));
 }
 
 export function delPref(key) {
-  return withKv('readwrite', (kv) => kv.delete(key));
+  return withKv('readwrite', (kv) => kv.delete(scopedKey(key)));
 }
 
 async function withStore(mode, fn) {
@@ -74,35 +79,42 @@ export async function dataUrlToBlob(dataUrl) {
 }
 
 export async function add(record) {
-  await withStore('readwrite', (store) => store.put(record));
+  const owned = { ...record, userId: currentUserId() };
+  await withStore('readwrite', (store) => store.put(owned));
   await prune();
-  return record;
+  return owned;
 }
 
 export async function list(limit = 60) {
   const all = await withStore('readonly', (store) => store.getAll());
   return (all || [])
+    .filter((item) => (item.userId || 'anonymous') === currentUserId())
     .sort((a, b) => b.createdAt - a.createdAt)
     .slice(0, limit);
 }
 
 export async function get(id) {
-  return withStore('readonly', (store) => store.get(id));
+  const item = await withStore('readonly', (store) => store.get(id));
+  return item && (item.userId || 'anonymous') === currentUserId() ? item : undefined;
 }
 
 export async function remove(id) {
-  await withStore('readwrite', (store) => store.delete(id));
+  const item = await get(id);
+  if (item) await withStore('readwrite', (store) => store.delete(id));
 }
 
 export async function clear() {
-  await withStore('readwrite', (store) => store.clear());
+  const all = await withStore('readonly', (store) => store.getAll());
+  const ids = (all || []).filter((item) => (item.userId || 'anonymous') === currentUserId()).map((item) => item.id);
+  await withStore('readwrite', (store) => ids.forEach((id) => store.delete(id)));
 }
 
 async function prune() {
   const all = await withStore('readonly', (store) => store.getAll());
-  if (!all || all.length <= MAX_RECORDS) return;
-  const sorted = all.sort((a, b) => a.createdAt - b.createdAt);
-  const stale = sorted.slice(0, all.length - MAX_RECORDS);
+  const mine = (all || []).filter((item) => (item.userId || 'anonymous') === currentUserId());
+  if (mine.length <= MAX_RECORDS) return;
+  const sorted = mine.sort((a, b) => a.createdAt - b.createdAt);
+  const stale = sorted.slice(0, mine.length - MAX_RECORDS);
   await withStore('readwrite', (store) => {
     stale.forEach((item) => store.delete(item.id));
   });

@@ -1,5 +1,5 @@
-import { createApp } from 'vue';
 import ImageEditorApp from './ImageEditorApp.vue';
 import './image-editor.css';
+import { mountAuthenticated } from '../auth.js';
 
-createApp(ImageEditorApp).mount('#app');
+await mountAuthenticated(ImageEditorApp);

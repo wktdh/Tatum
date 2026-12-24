@@ -11,9 +11,15 @@ import {
   copyPrompt,
   reuseParams,
   deleteLightboxFromHistory,
+  canSaveToLibrary,
+  saveItemToLibrary,
   modeLabelOf,
   fileNameOf,
 } from '../state.js';
+
+const canSaveLib = computed(() => canSaveToLibrary(state.lightbox.item));
+const savingLib = computed(() => Boolean(state.lightbox.item && state.library.saving[state.lightbox.item.id]));
+const savedLib = computed(() => Boolean(state.lightbox.item && state.library.saved[state.lightbox.item.id]));
 
 const info = computed(() => {
   const item = state.lightbox.item;
@@ -36,7 +42,21 @@ const info = computed(() => {
       : ['尺寸', `${item.width} × ${item.height}`],
     ['种子', item.params?.seed || '随机'],
   ];
-  return { item, rows, refined, prompt, negativePrompt, canRefine: item.kind !== 'video' };
+  let template = null;
+  const snap = item.params?.template;
+  if (snap && typeof snap === 'object') {
+    const known = state.templates.find((t) => t.id === snap.id);
+    const values = snap.values && typeof snap.values === 'object' ? snap.values : {};
+    const entries = Object.entries(values).map(([key, value]) => {
+      const field = known?.fields?.find((f) => f.key === key);
+      let display;
+      if (typeof value === 'boolean') display = value ? '是' : '否';
+      else display = String(value ?? '');
+      return [field?.label || key, display];
+    });
+    template = { name: snap.name || snap.id || '模板', version: snap.version || 1, entries };
+  }
+  return { item, rows, refined, prompt, negativePrompt, template, canRefine: item.kind !== 'video' };
 });
 </script>
 
@@ -70,6 +90,17 @@ const info = computed(() => {
             </div>
             <div class="meta-prompt">{{ info.negativePrompt }}</div>
           </div>
+          <div v-if="info.template" class="meta-template">
+            <div class="meta-title">
+              <span>作图模板</span>
+              <b>{{ info.template.name }} <em>v{{ info.template.version }}</em></b>
+            </div>
+            <div v-if="info.template.entries.length" class="meta-template-values">
+              <div v-for="[k, v] in info.template.entries" :key="k">
+                <span>{{ k }}</span><b>{{ v || '（空）' }}</b>
+              </div>
+            </div>
+          </div>
           <div class="meta-list">
             <div v-for="[k, v] in info.rows" :key="k"><span>{{ k }}</span><b>{{ v }}</b></div>
           </div>
@@ -82,6 +113,10 @@ const info = computed(() => {
           </button>
           <button type="button" :class="{ solid: !info.canRefine }" @click="downloadItem(info.item)">
             <svg class="ic"><use href="#i-download" /></svg>{{ info.item.kind === 'video' ? '下载视频' : '下载原图' }}
+          </button>
+          <button v-if="canSaveLib" type="button" :disabled="savingLib || savedLib" @click="saveItemToLibrary(info.item)">
+            <svg class="ic"><use :href="savedLib ? '#i-check' : '#i-stack'" /></svg>
+            {{ savingLib ? '正在存入素材库…' : savedLib ? '已存入素材库' : '存入素材库' }}
           </button>
           <button v-if="!info.refined" type="button" @click="reuseParams(info.item)">
             <svg class="ic"><use href="#i-refresh" /></svg>用同样参数再来一张

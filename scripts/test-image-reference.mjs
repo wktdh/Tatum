@@ -3,10 +3,11 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { once } from 'node:events';
+import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
 import sharp from 'sharp';
-import { prepareReferenceEdit, restoreReferenceEdit } from '../lib/image-edit.mjs';
+import { prepareReferenceEdit, restoreReferenceEdit, removeConnectedBackground, wantsTransparentBackground } from '../lib/image-edit.mjs';
 import { initSettings } from '../lib/settings.mjs';
 import * as provider from '../providers/openai.mjs';
 import { initBatch, setBatchDir, startBatch, getBatchStatus } from '../lib/batch.mjs';
@@ -115,7 +116,24 @@ try {
   const restoredOldUpload = await restoreReferenceEdit({ dataUrl: dataUrl(unexpectedResolution) }, oldUpload);
   assert.equal(restoredOldUpload.width, 70, 'older compressed references retain their recorded original dimensions');
   assert.equal(restoredOldUpload.height, 134);
-  console.log('PASS: mask direction, aspect ratio, non-native model resolution, exact alpha and legacy dimensions');
+  assert.equal(wantsTransparentBackground('其他区域的背景色透明', ''), true);
+  assert.equal(wantsTransparentBackground('keep the background opaque', ''), false);
+  const flatBackground = await sharp({ create: { width: 32, height: 24, channels: 3, background: '#edf0f4' } })
+    .composite([{ input: await sharp({ create: { width: 12, height: 10, channels: 4, background: '#7b31c8' } }).png().toBuffer(), left: 10, top: 7 }])
+    .png().toBuffer();
+  const transparentResult = await removeConnectedBackground(flatBackground);
+  const transparentRaw = await sharp(transparentResult).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+  assert.equal(transparentRaw.data[3], 0, 'connected background becomes transparent');
+  const centerOffset = (12 * transparentRaw.info.width + 16) * transparentRaw.info.channels;
+  assert.equal(transparentRaw.data[centerOffset + 3], 255, 'foreground remains opaque');
+  const opaqueReference = await sharp({ create: { width: 35, height: 27, channels: 3, background: '#edf0f4' } })
+    .composite([{ input: await sharp({ create: { width: 12, height: 10, channels: 4, background: '#7b31c8' } }).png().toBuffer(), left: 10, top: 8 }])
+    .png().toBuffer();
+  const transparentEdit = await prepareReferenceEdit(dataUrl(opaqueReference), '64x64', { width: 35, height: 27 }, { transparentBackground: true });
+  const transparentRestore = await restoreReferenceEdit({ dataUrl: dataUrl(opaqueReference) }, transparentEdit);
+  const transparentMeta = await sharp(bytes(transparentRestore)).metadata();
+  assert.equal(transparentMeta.hasAlpha, true, 'opaque model output still gets a real alpha channel');
+  console.log('PASS: opaque model output falls back to alpha extraction without crashing');
 
   const generated = await sharp({ create: { width: 1254, height: 1254, channels: 3, background: '#7030a0' } }).png().toBuffer();
   mock = http.createServer(async (req, res) => {
@@ -159,6 +177,12 @@ try {
     OPENAI_API_KEY: 'test-reference-key', OPENAI_IMAGE_MODEL: 'gpt-image-2.5-sunburst',
     OPENAI_BASE_URL: 'http://127.0.0.1:' + mock.address().port + '/v1',
   }));
+  const testSession = 'reference-test-session';
+  await writeFile(path.join(root, 'data/auth.json'), JSON.stringify({
+    version: 1,
+    users: [{ id: 'reference-test-user', username: 'tester', role: 'admin', salt: 'test', passwordHash: '', createdAt: Date.now() }],
+    sessions: [{ hash: createHash('sha256').update(testSession).digest('hex'), userId: 'reference-test-user', expiresAt: Date.now() + 3600000 }],
+  }));
   const reservation = http.createServer();
   reservation.listen(0, '127.0.0.1');
   await once(reservation, 'listening');
@@ -171,9 +195,15 @@ try {
   app.stdout.on('data', chunk => { appLog += chunk; });
   app.stderr.on('data', chunk => { appLog += chunk; });
   const base = 'http://127.0.0.1:' + port;
+  const nativeAppFetch = globalThis.fetch;
+  globalThis.fetch = (input, options = {}) => nativeAppFetch(input, { ...options, headers: { ...(options.headers || {}), Cookie: 'tatum_session=' + testSession, 'X-Tatum-Local': '1' } });
   await waitFor(async () => {
     if (app.exitCode !== null) throw new Error(appLog);
-    try { return (await fetch(base + '/api/config')).ok; } catch { return false; }
+    try {
+      const response = await fetch(base + '/api/config');
+      if (!response.ok) { appLog += `\nCONFIG ${response.status}: ${await response.text()}`; }
+      return response.ok;
+    } catch (error) { appLog += `\nFETCH ${error.message}`; return false; }
   }, 'test app did not start');
 
   async function generate(params, kind = 'image2image') {
@@ -186,6 +216,11 @@ try {
       return ['succeeded', 'failed'].includes(task.status) ? task : null;
     }, 'image task did not finish');
   }
+
+  const transparentTask = await generate({ prompt: '重新设计内容，其他区域的背景色透明', refImages: [], ratio: '1:1' }, 'text2image');
+  assert.equal(transparentTask.status, 'succeeded', transparentTask.error);
+  assert.equal(requests.at(-1).background, 'transparent', 'transparent prompt requests a real transparent background');
+  requests.length = 0;
 
   const first = await generate({ negativePrompt: 'no cropped frame', count: 3 });
   assert.equal(first.status, 'succeeded', first.error);
@@ -323,6 +358,7 @@ try {
   console.log('PASS: batch processing writes an exact-size PNG with the original alpha');
   console.log('All reference image editing checks passed. No external image API was called.');
 } finally {
+  if (typeof nativeAppFetch === 'function') globalThis.fetch = nativeAppFetch;
   if (app && app.exitCode === null) { app.kill(); await once(app, 'close'); }
   if (mock) await new Promise(resolve => mock.close(resolve));
   const resolvedRoot = path.resolve(root);

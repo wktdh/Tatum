@@ -20,6 +20,7 @@ const MAP = {
   'i-refresh': 'arrow-counter-clockwise',
   'i-reset': 'broom',
   'i-edit': 'pencil-simple',
+  'i-tag': 'tag',
   'i-history': 'clock-counter-clockwise',
   'i-panel': 'sidebar-simple',
   'i-stack': 'stack',

@@ -1,11 +1,15 @@
 <script setup>
 import { computed, onMounted, onBeforeUnmount, reactive, ref, watch, nextTick } from 'vue';
 import logo from '../../tatum-logo.png';
+import LibraryPicker from '../shared/LibraryPicker.vue';
+import { libraryItemToFile } from '../library-api.js';
 import { mediaUrl, uploadVideoAsset, videoApi } from './api.js';
+import AuthUserButton from '../auth/AuthUserButton.vue';
+import { currentUserId } from '../auth.js';
 
 const clips = ref([]), assets = ref([]), selected = ref(0), tab = ref('clip'), player = ref(null);
 const uploading = ref(false), starting = ref(false), error = ref(''), notice = ref(''), available = ref(true), job = ref(null), rendered = ref(null);
-const fileInput = ref(null), musicInput = ref(null), showLibrary = ref(false), cursor = ref(0);
+const fileInput = ref(null), musicInput = ref(null), showLibrary = ref(false), cursor = ref(0), libraryOpen = ref(false);
 const options = reactive({ ratio: 'source', fit: 'pad', resolution: 720, quality: 'standard', bgm: '', musicVolume: 0.3, texts: [] });
 const current = computed(() => clips.value[selected.value]);
 const busy = computed(() => starting.value || ['queued', 'running'].includes(job.value?.status));
@@ -21,9 +25,9 @@ const clipStyle = computed(() => ({ objectFit: options.fit === 'crop' ? 'cover' 
 const time = n => `${Math.floor((n || 0) / 60).toString().padStart(2, '0')}:${((n || 0) % 60).toFixed(1).padStart(4, '0')}`;
 const roundSeconds = n => Math.round((Number(n) || 0) * 100) / 100;
 let pollTimer, saveTimer;
-const draftKey = 'tatum-video-editor-v1';
+const draftKey = () => `tatum-video-editor-v1:${currentUserId()}`;
 function saveDraft() {
-  try { localStorage.setItem(draftKey, JSON.stringify({ clips: clips.value, options, jobId: job.value?.id })); }
+  try { localStorage.setItem(draftKey(), JSON.stringify({ clips: clips.value, options, jobId: job.value?.id })); }
   catch { /* Editing still works if browser storage is disabled. */ }
 }
 watch([clips, options, job], () => { clearTimeout(saveTimer); saveTimer = setTimeout(saveDraft, 250); }, { deep: true });
@@ -47,6 +51,21 @@ async function importFiles(files, forMusic = false) {
     }
   } catch (e) { error.value = e.message; }
   finally { uploading.value = false; if (fileInput.value) fileInput.value.value = ''; if (musicInput.value) musicInput.value.value = ''; }
+}
+async function onLibraryPick(items) {
+  libraryOpen.value = false;
+  const list = Array.isArray(items) ? items : [];
+  if (!list.length) return;
+  uploading.value = true; error.value = '';
+  try {
+    for (const item of list) {
+      const picked = await libraryItemToFile(item);
+      const a = await uploadVideoAsset(picked, picked.name);
+      if (!assets.value.some(x => x.id === a.id)) assets.value.unshift(a);
+      addAsset(a);
+    }
+  } catch (e) { error.value = e.message; }
+  finally { uploading.value = false; }
 }
 function move(index, direction) {
   const target = index + direction;
@@ -98,7 +117,7 @@ onMounted(async () => {
     available.value = (await videoApi('capabilities')).available;
     assets.value = (await videoApi('assets')).assets;
     try {
-      const d = JSON.parse(localStorage.getItem(draftKey) || 'null');
+      const d = JSON.parse(localStorage.getItem(draftKey()) || 'null');
       if (d) {
         clips.value = (d.clips || []).filter(c => assets.value.some(a => a.id === c.id)).map(c => ({ ...c, start: roundSeconds(c.start), end: roundSeconds(c.end), duration: roundSeconds(c.duration) }));
         Object.assign(options, d.options);
@@ -116,6 +135,7 @@ onBeforeUnmount(() => { clearTimeout(pollTimer); clearTimeout(saveTimer); saveDr
   <header class="topbar">
     <a class="brand ve-brand" href="/"><img :src="logo" class="logo" alt="Tatum" /><div class="brand-text"><h1>Tatum</h1><p>视频编辑 · 让创作再进一步</p></div></a>
     <div class="ve-topbar-actions">
+      <AuthUserButton />
       <button class="ve-button" :disabled="busy" @click="newProject">新建项目</button>
       <button class="ve-button" @click="showLibrary = !showLibrary">素材与导出 {{ assets.length }}</button>
       <button class="ve-button ve-primary" :disabled="uploading" @click="fileInput.click()">{{ uploading ? '正在导入…' : '＋ 导入视频' }}</button>
@@ -153,9 +173,10 @@ onBeforeUnmount(() => { clearTimeout(pollTimer); clearTimeout(saveTimer); saveDr
       </aside>
     </div>
     <!-- Phosphor Icons v2.1.1 Regular, MIT: arrow-left and arrow-right. -->
-    <section class="ve-card ve-timeline"><div class="ve-panel-head"><div><h3>片段时间线 <span class="count-pill">{{ clips.length }}</span></h3></div></div><div class="ve-clip-list"><article v-for="(c, i) in clips" :key="c.key" class="ve-clip" :class="{ selected: selected === i }"><button class="ve-clip-select" @click="select(i)"><video :src="mediaUrl(c.id) + '#t=0.1'" preload="metadata" muted /><span><b>{{ i + 1 }}. {{ c.name }}</b><small>{{ time(c.start) }} — {{ time(c.end) }} · {{ c.speed }}×</small></span></button><div class="ve-clip-actions"><button :disabled="i === 0" aria-label="前移片段" @click="move(i,-1)"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="M224,128a8,8,0,0,1-8,8H59.31l58.35,58.34a8,8,0,0,1-11.32,11.32l-72-72a8,8,0,0,1,0-11.32l72-72a8,8,0,0,1,11.32,11.32L59.31,120H216A8,8,0,0,1,224,128Z" /></svg></button><button :disabled="i === clips.length - 1" aria-label="后移片段" @click="move(i,1)"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="M221.66,133.66l-72,72a8,8,0,0,1-11.32-11.32L196.69,136H40a8,8,0,0,1,0-16H196.69L138.34,61.66a8,8,0,0,1,11.32-11.32l72,72A8,8,0,0,1,221.66,133.66Z" /></svg></button><button aria-label="复制片段" @click="duplicate(i)">复制</button><button aria-label="移除片段" @click="remove(i)">移除</button></div></article><button class="ve-add-clip" :disabled="uploading" @click="fileInput.click()">＋<span>添加片段</span></button></div></section>
+    <section class="ve-card ve-timeline"><div class="ve-panel-head"><div><h3>片段时间线 <span class="count-pill">{{ clips.length }}</span></h3></div></div><div class="ve-clip-list"><article v-for="(c, i) in clips" :key="c.key" class="ve-clip" :class="{ selected: selected === i }"><button class="ve-clip-select" @click="select(i)"><video :src="mediaUrl(c.id) + '#t=0.1'" preload="metadata" muted /><span><b>{{ i + 1 }}. {{ c.name }}</b><small>{{ time(c.start) }} — {{ time(c.end) }} · {{ c.speed }}×</small></span></button><div class="ve-clip-actions"><button :disabled="i === 0" aria-label="前移片段" @click="move(i,-1)"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="M224,128a8,8,0,0,1-8,8H59.31l58.35,58.34a8,8,0,0,1-11.32,11.32l-72-72a8,8,0,0,1,0-11.32l72-72a8,8,0,0,1,11.32,11.32L59.31,120H216A8,8,0,0,1,224,128Z" /></svg></button><button :disabled="i === clips.length - 1" aria-label="后移片段" @click="move(i,1)"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="M221.66,133.66l-72,72a8,8,0,0,1-11.32-11.32L196.69,136H40a8,8,0,0,1,0-16H196.69L138.34,61.66a8,8,0,0,1,11.32-11.32l72,72A8,8,0,0,1,221.66,133.66Z" /></svg></button><button aria-label="复制片段" @click="duplicate(i)">复制</button><button aria-label="移除片段" @click="remove(i)">移除</button></div></article><button class="ve-add-clip" :disabled="uploading" @click="fileInput.click()">＋<span>添加片段</span></button><button class="ve-add-clip" :disabled="uploading || clips.length >= 30" title="从素材库选择已入库的视频，无需再次上传" @click="libraryOpen = true">＋<span>从素材库选择</span></button></div></section>
     <section v-if="outputs.length" class="ve-recent"><h3>最近导出</h3><div class="ve-output-row" v-for="a in outputs.slice(0,5)" :key="a.id"><span>{{ a.name }}</span><small>{{ a.width }} × {{ a.height }} · {{ time(a.duration) }}</small><button class="ve-button" @click="rendered = a">预览</button><button class="ve-button" @click="addAsset(a)">继续编辑</button><a class="ve-button" :href="`/api/video/assets/${a.id}/download`">下载</a></div></section>
   </main>
+  <LibraryPicker v-if="libraryOpen" kind="video" :multiple="true" :max="Math.max(0, 30 - clips.length)" title="从素材库选择视频" @close="libraryOpen = false" @confirm="onLibraryPick" />
 </template>
 
 

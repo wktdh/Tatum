@@ -1,4 +1,4 @@
-import { createApp } from 'vue';
 import BatchApp from './BatchApp.vue';
+import { mountAuthenticated } from '../auth.js';
 
-createApp(BatchApp).mount('#app');
+await mountAuthenticated(BatchApp);

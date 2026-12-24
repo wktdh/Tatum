@@ -10,3 +10,10 @@ data/
 *.log
 build/
 release/
+
+# 本地生成/调试产物
+output/
+tmp/
+
+# 模板为运行时数据（内置模板启动时生成，自定义模板属于本机用户）
+templates/

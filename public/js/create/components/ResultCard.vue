@@ -2,13 +2,25 @@
 <script setup>
 import { computed } from 'vue';
 import MediaView from './MediaView.vue';
-import { openLightbox, openRefine, downloadItem, copyPrompt, editVideo } from '../state.js';
+import {
+  state,
+  openLightbox,
+  openRefine,
+  downloadItem,
+  copyPrompt,
+  editVideo,
+  canSaveToLibrary,
+  saveItemToLibrary,
+} from '../state.js';
 
 const props = defineProps({
   item: { type: Object, required: true },
 });
 
 const refined = computed(() => Boolean(props.item.params?.refine));
+const canSave = computed(() => canSaveToLibrary(props.item));
+const savingToLibrary = computed(() => Boolean(state.library.saving[props.item.id]));
+const savedToLibrary = computed(() => Boolean(state.library.saved[props.item.id]));
 const sizeLabel = computed(() =>
   props.item.kind === 'video'
     ? `${props.item.resolution || '视频'} · ${props.item.duration}s`
@@ -24,6 +36,17 @@ const sizeLabel = computed(() =>
         <button v-if="item.kind === 'video' && !item.frames?.length" type="button" title="编辑视频" @click="editVideo(item)"><svg class="ic"><use href="#i-edit" /></svg></button>
         <button v-if="item.kind !== 'video'" type="button" title="继续修改这张图" @click="openRefine(item)">
           <svg class="ic"><use href="#i-edit" /></svg>
+        </button>
+        <button
+          v-if="canSave"
+          type="button"
+          :title="savingToLibrary ? '正在存入素材库…' : savedToLibrary ? '已存入素材库' : '存入素材库'"
+          :aria-label="savedToLibrary ? '已存入素材库' : '存入素材库'"
+          :disabled="savingToLibrary || savedToLibrary"
+          :class="{ 'is-done': savedToLibrary }"
+          @click="saveItemToLibrary(item)"
+        >
+          <svg class="ic"><use :href="savedToLibrary ? '#i-check' : '#i-stack'" /></svg>
         </button>
         <button type="button" title="下载" @click="downloadItem(item)">
           <svg class="ic"><use href="#i-download" /></svg>

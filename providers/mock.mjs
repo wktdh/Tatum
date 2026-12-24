@@ -1,12 +1,13 @@
 // 模拟服务商：不调用任何外部接口，用确定性算法生成构图，用于跑通全链路与界面验收。
 // 走的是与真实服务商完全一致的异步任务流程，因此切换 PROVIDER 不需要改动任何界面代码。
 
-import { RATIOS, sleep } from '../lib/media.mjs';
+import { RATIOS, sleep, splitDataUrl } from '../lib/media.mjs';
+import { loadSharp } from '../lib/resize.mjs';
 
 export const id = 'mock';
 export const label = '模拟模式（本地构图）';
 export const short = '模拟模式';
-export const supports = { image: true, video: true, imageEdit: true, seed: true };
+export const supports = { image: true, video: true, imageEdit: true, inpaint: true, seed: true };
 export const maxRefImages = 10;
 // 模拟模式不限时长，给一个宽松范围用于界面预览（真实范围见 providers/ark.mjs 的 videoDuration）
 export const videoDuration = { min: 1, max: 60 };
@@ -185,7 +186,93 @@ function sourceDims({ width, height } = {}) {
   return [Math.round(w * scale), Math.round(h * scale)];
 }
 
+function hexToRgb(hex) {
+  const value = String(hex || '').replace('#', '');
+  return [
+    parseInt(value.slice(0, 2), 16) || 0,
+    parseInt(value.slice(2, 4), 16) || 0,
+    parseInt(value.slice(4, 6), 16) || 0,
+  ];
+}
+
+// 局部重绘模拟：保留底图原像素，仅在蒙版白色区域叠加半透明色块，输出同尺寸 PNG。
+async function mockInpaint(params, onProgress) {
+  const {
+    prompt = '',
+    negativePrompt = '',
+    refImages = [],
+    mask = '',
+    count = 1,
+    seed = '',
+  } = params;
+  const source = refImages[0];
+  if (typeof source !== 'string' || typeof mask !== 'string') {
+    throw new Error('局部重绘需要底图与蒙版');
+  }
+  const sourceParts = splitDataUrl(source);
+  const maskParts = splitDataUrl(mask);
+  if (!sourceParts || !maskParts) throw new Error('底图或蒙版数据无法识别');
+
+  const sharp = await loadSharp();
+  const imageInput = Buffer.from(sourceParts.base64, 'base64');
+  const maskInput = Buffer.from(maskParts.base64, 'base64');
+
+  const { data: rgb, info } = await sharp(imageInput)
+    .rotate()
+    .toColourspace('srgb')
+    .removeAlpha()
+    .raw()
+    .toBuffer({ resolveWithObject: true });
+  const width = info.width;
+  const height = info.height;
+  const maskGray = await sharp(maskInput)
+    .rotate()
+    .resize(width, height, { fit: 'fill' })
+    .flatten({ background: '#000000' })
+    .greyscale()
+    .raw()
+    .toBuffer();
+
+  const total = Math.max(1, Math.min(4, Number(count) || 1));
+  const baseSeed = seed ? Number(seed) : pickPhaseSeed();
+  const results = [];
+  for (let i = 0; i < total; i++) {
+    onProgress(`正在模拟重绘第 ${i + 1} / ${total} 张`, 10 + Math.round((i / total) * 80));
+    await sleep(500 + Math.random() * 300);
+    const rand = rng(hash32(`${prompt}|${negativePrompt}|${baseSeed + i}`));
+    const pal = PALETTES[Math.floor(rand() * PALETTES.length)];
+    const [cr, cg, cb] = hexToRgb(pal[i % 2 === 0 ? 0 : 1]);
+    const out = Buffer.alloc(rgb.length);
+    for (let p = 0, m = 0; p < rgb.length; p += 3, m++) {
+      const w = maskGray[m];
+      if (w < 8) {
+        out[p] = rgb[p];
+        out[p + 1] = rgb[p + 1];
+        out[p + 2] = rgb[p + 2];
+      } else {
+        const a = (w / 255) * 0.55;
+        out[p] = Math.round(rgb[p] * (1 - a) + cr * a);
+        out[p + 1] = Math.round(rgb[p + 1] * (1 - a) + cg * a);
+        out[p + 2] = Math.round(rgb[p + 2] * (1 - a) + cb * a);
+      }
+    }
+    const png = await sharp(out, { raw: { width, height, channels: 3 } }).png().toBuffer();
+    results.push({
+      kind: 'image',
+      mime: 'image/png',
+      dataUrl: `data:image/png;base64,${png.toString('base64')}`,
+      width,
+      height,
+      seed: baseSeed + i,
+      mock: true,
+    });
+  }
+  onProgress('完成', 100);
+  return results;
+}
+
 export async function images(params, onProgress = () => {}) {
+  if (params.op === 'inpaint') return mockInpaint(params, onProgress);
   const {
     prompt = '',
     negativePrompt = '',
